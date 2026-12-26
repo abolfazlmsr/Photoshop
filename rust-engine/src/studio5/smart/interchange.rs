@@ -117,16 +117,28 @@ pub fn import(session: &mut StudioSession, sources: Vec<PlacedSource>, layers: V
             image: None,
             from_preview: false,
         };
-        let loaded = source.load(&ctx, project.as_deref());
-        if loaded.is_err() || check_quad(&quad).is_err() {
+        // A large embedded content is not decoded while the file opens: the layer
+        // pixels already show the result, and decoding every smart object eagerly
+        // (a nested document each, with no budget) is part of the open crash. The
+        // content loads at its first real use, through `image_of`.
+        #[cfg(target_os = "android")]
+        let lazy = matches!(&src.data, PlacedData::Embedded(b) if b.len() > 8 << 20)
+            || w as u64 * h as u64 * 4 > 64 << 20;
+        #[cfg(not(target_os = "android"))]
+        let lazy = false;
+        let already = state.sources.contains_key(&source.id);
+        let loaded = if lazy || already { None } else { Some(source.load(&ctx, project.as_deref())) };
+        if loaded.as_ref().is_some_and(|r| r.is_err()) || check_quad(&quad).is_err() {
             // The engine cannot decode this type. The pixels of the layer are the content.
             let r = layer_rect(l);
             (w, h) = (r.w, r.h);
             quad = rect_quad(r.x as f64, r.y as f64, w as f64, h as f64);
-            source.image = Some(Arc::new(SourceImage::new(l.pixels.clone_surface())));
-            source.from_preview = true;
-            notes.push(format!("\"{}\": the engine shows the saved pixels of this content", src.name));
-        } else if let Ok(img) = &loaded {
+            if !lazy {
+                source.image = Some(Arc::new(SourceImage::new(l.pixels.clone_surface())));
+                source.from_preview = true;
+                notes.push(format!("\"{}\": the engine shows the saved pixels of this content", src.name));
+            }
+        } else if let Some(Ok(img)) = &loaded {
             (w, h) = (img.w(), img.h());
         }
         (source.w, source.h) = (w, h);

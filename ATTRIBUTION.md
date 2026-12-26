@@ -22,6 +22,9 @@ The files in `assets/fonts/` have the SIL Open Font License 1.1:
 
 - `Inter-Regular.ttf`, `Inter-Medium.ttf`, `Inter-SemiBold.ttf`: see `assets/fonts/OFL-Inter.txt`.
 - `JetBrainsMono-Regular.ttf`: see `assets/fonts/OFL-JetBrainsMono.txt`.
+- `Vazirmatn-Regular.ttf`, `Vazirmatn-Medium.ttf`, `Vazirmatn-SemiBold.ttf`
+  (from https://github.com/rastikerdar/vazirmatn): see
+  `assets/fonts/OFL-Vazirmatn.txt`.
 
 ## Icons
 

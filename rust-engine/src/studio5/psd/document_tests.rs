@@ -337,3 +337,42 @@ fn a_shape_of_the_shape_tool_is_an_editable_shape_in_the_file() {
     let far = s.composite_output().data.iter().zip(&back.composite_output().data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(far <= 1, "{far}");
 }
+
+#[test]
+fn a_document_past_the_budget_opens_as_the_merged_image_with_a_warning() {
+    let f = File::parse(&Blob::from(file("layers.psd"))).unwrap();
+    let est = import::estimate(&f, false);
+    assert!(est.retained() > est.merged && est.masks > 0, "{est:?}");
+    // A budget that holds the merged image but not the layers: graceful fallback.
+    let out = import::import_with_budget(&f, false, None, est.merged).unwrap();
+    assert!(out.merged_fallback && out.flat && out.doc.layers.len() == 1);
+    assert!(out.warnings.iter().any(|w| w.contains("only the merged image")), "{:?}", out.warnings);
+    // A budget that holds nothing: a refusal with the numbers, not a crash.
+    let err = match import::import_with_budget(&f, false, None, 1) {
+        Ok(_) => panic!("a budget of 1 byte must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("cannot open on this device"), "{err}");
+    // The full budget opens the layers.
+    let out = import::import_with_budget(&f, false, None, import::BUDGET).unwrap();
+    assert!(!out.merged_fallback && out.doc.layers.len() > 1);
+}
+
+#[test]
+fn the_preview_decodes_only_sampled_rows() {
+    for (name, data) in FILES {
+        let p = super::preview(data, 4).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(p.w.max(p.h) <= 4 && p.data.len() == p.w as usize * p.h as usize * 4, "{name}");
+        let est = super::estimate(data).unwrap();
+        assert!(est.merged > 0, "{name}");
+    }
+}
+
+#[test]
+fn opening_a_file_does_not_copy_it_into_the_history() {
+    let s = open("layers.psd");
+    assert!(!s.dirty);
+    // The history head used to hold a tile copy of every layer from the open on.
+    assert!(s.history.memory_used() < 64 * 1024, "history holds {} bytes after open", s.history.memory_used());
+    assert!(s.v5.project.open_warnings.is_empty() || !s.v5.psd.warnings.is_empty());
+}

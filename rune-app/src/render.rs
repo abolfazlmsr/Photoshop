@@ -200,6 +200,58 @@ pub struct Render {
     bounds: (u64, HashMap<u32, Option<Rect>>),
 }
 
+impl Render {
+    /// Carries the pictures of an unchanged document from revision `from` to
+    /// `to` (see `AppState::touch_ui`): selecting a layer or opening a window
+    /// must not composite the document or rebuild every layer thumbnail.
+    /// `flat_valid` is false when the flat picture can depend on what changed
+    /// (a mask view or an override picture); then only the layer pictures,
+    /// which depend on the layers alone, are carried over.
+    pub fn keep_for_ui(&mut self, from: u64, to: u64, flat_valid: bool) {
+        if self.thumbs.0 == from {
+            self.thumbs.0 = to;
+        }
+        if self.bounds.0 == from {
+            self.bounds.0 = to;
+        }
+        if !flat_valid {
+            return;
+        }
+        if let Some((rev, _)) = &mut self.flat
+            && *rev == from
+        {
+            *rev = to;
+        }
+        if let Some((rev, _)) = &mut self.navigator
+            && *rev == from
+        {
+            *rev = to;
+        }
+        if let Some((rev, _)) = &mut self.histogram
+            && *rev == from
+        {
+            *rev = to;
+        }
+        if let Some((rev, _, _)) = &mut self.before
+            && *rev == from
+        {
+            *rev = to;
+        }
+        if let Some((key, _)) = &mut self.outline
+            && key.revision == from
+        {
+            key.revision = to;
+        }
+        // A stroke part that waits for its frame still belongs to the flat
+        // picture above; only its end revision moves with the window.
+        if let Some(part) = &mut self.part
+            && part.to == from
+        {
+            part.to = to;
+        }
+    }
+}
+
 impl AppState {
     /// The composite of the active document, as the canvas shows it.
     pub fn flat(&self) -> Ref<'_, Surface> {

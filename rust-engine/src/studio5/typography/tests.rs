@@ -218,6 +218,82 @@ fn unusual_text_does_not_fail() {
 }
 
 #[test]
+fn persian_falls_back_to_bundled_vazirmatn_and_joins() {
+    // The style names Inter, which has no Arabic glyphs. With no system
+    // fonts (the Android case before this fix) the bundled Vazirmatn must
+    // take over, or سلام draws as tofu boxes.
+    let m = TextModel::new("سلام", style(64.0), ParagraphStyle::default());
+    let l = layout(&m, &library());
+    assert!(l.missing_characters.is_empty(), "missing {:?}", l.missing_characters);
+    assert!(l.limited_scripts.is_empty(), "limited {:?}", l.limited_scripts);
+    assert!(l.glyphs.iter().all(|g| g.font.font.info.family == "Vazirmatn"), "{:?}", l.glyphs.iter().map(|g| &g.font.font.info.full_name).collect::<Vec<_>>());
+    assert!(l.glyphs.iter().all(|g| g.id != 0), "a glyph is .notdef");
+    // Joined and right-to-left: three glyphs (س initial, the لا ligature,
+    // م isolated), drawn left to right in reverse logical order.
+    let mut by_x: Vec<_> = l.glyphs.iter().collect();
+    by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(by_x.iter().map(|g| g.cluster).collect::<Vec<_>>(), vec![3, 1, 0]);
+    let face = ttf_parser::Face::parse(TypeFont::VazirmatnRegular.font_bytes(), 0).unwrap();
+    let seen = by_x.iter().find(|g| g.cluster == 0).unwrap();
+    assert_ne!(seen.id, face.glyph_index('س').unwrap().0, "س is not in its initial form");
+    // And it renders real ink, not hollow boxes.
+    let raster = render::rasterize(&render::shapes(&m, &l), m.anti_alias, 400, 160);
+    let ink = raster.surface.data.chunks(4).filter(|p| p[3] > 0).count();
+    assert!(ink > 800, "ink pixels {ink}");
+}
+
+#[test]
+fn the_android_system_scan_reads_only_a_bounded_set_of_text_fonts() {
+    use std::path::PathBuf;
+    let files: Vec<PathBuf> = [
+        "/system/fonts/NotoColorEmoji.ttf",
+        "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+        "/system/fonts/SomeOemDisplayFont.ttf",
+        "/system/fonts/NotoNaskhArabic-Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/SamsungSans-Regular.ttf",
+        "/product/fonts/NotoSans-Regular.ttf",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let kept = super::fonts::limited_android_files(files);
+    let names: Vec<String> = kept.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["Roboto-Regular.ttf", "SamsungSans-Regular.ttf", "NotoNaskhArabic-Regular.ttf", "NotoSans-Regular.ttf"]);
+    // And the count is capped however many Roboto weights a phone ships.
+    let many: Vec<PathBuf> = (0..200).map(|i| PathBuf::from(format!("/system/fonts/Roboto-{i}.ttf"))).collect();
+    assert_eq!(super::fonts::limited_android_files(many).len(), 64);
+}
+
+#[test]
+fn mixed_persian_and_latin_shape_together() {
+    let m = TextModel::new("سلام hello دنیا", style(48.0), ParagraphStyle::default());
+    let l = layout(&m, &library());
+    assert!(l.missing_characters.is_empty(), "missing {:?}", l.missing_characters);
+    assert!(l.glyphs.iter().all(|g| g.id != 0));
+    let families: Vec<&str> = l.glyphs.iter().map(|g| g.font.font.info.family.as_str()).collect();
+    assert!(families.contains(&"Vazirmatn") && families.contains(&"Inter"), "{families:?}");
+    let raster = render::rasterize(&render::shapes(&m, &l), m.anti_alias, 600, 160);
+    assert!(raster.surface.data.chunks(4).filter(|p| p[3] > 0).count() > 800);
+}
+
+#[test]
+fn a_persian_type_layer_renders_on_the_canvas() {
+    // The path the type tool takes: a spec in Inter SemiBold (the default
+    // font) whose text is Persian, redrawn by the typography engine.
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 600, "height": 200, "bg": "white"}));
+    s.v5.typography.no_system_fonts = true;
+    let id = s.add_type_layer("سلام دنیا".into(), 40, 40, 64.0);
+    s.rerasterize_type_layer(id);
+    let i = s.doc.find_layer_index(id).unwrap();
+    let ink = s.doc.layers[i].pixels.data.chunks(4).filter(|p| p[3] > 0).count();
+    assert!(ink > 800, "ink pixels {ink}");
+    let (_, l) = layout_of(&s, id).unwrap();
+    assert!(l.missing_characters.is_empty(), "missing {:?}", l.missing_characters);
+}
+
+#[test]
 fn edits_keep_text_and_undo_restores_the_model() {
     let mut s = session();
     let r = run(&mut s, "type.new", json!({"text": "Hello world", "x": 10, "y": 10, "size": 30}));

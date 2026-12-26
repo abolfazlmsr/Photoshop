@@ -130,12 +130,16 @@ impl Cache {
         }
         c.size += size;
         if c.size > self.limit {
-            // Remove the oldest entries down to 3/4 of the limit. The sort runs only once for
-            // many new entries.
-            let mut order: Vec<(u64, u128, usize)> = c.map.iter().map(|(k, e)| (e.used, *k, e.size)).collect();
+            // Remove entries down to 3/4 of the limit. The sort runs only once for
+            // many new entries. Finished document tiles go last: a group buffer or
+            // an effect plane is four times a tile, and evicting finished tiles for
+            // them makes the next composite redraw every layer (cache thrash on a
+            // phone, where the limit holds about two canvases of tiles).
+            let mut order: Vec<(bool, u64, u128, usize)> =
+                c.map.iter().map(|(k, e)| (matches!(e.item, Item::Bytes(_)), e.used, *k, e.size)).collect();
             order.sort_unstable();
             let target = self.limit / 4 * 3;
-            for (_, k, size) in order {
+            for (_, _, k, size) in order {
                 if c.size <= target {
                     break;
                 }

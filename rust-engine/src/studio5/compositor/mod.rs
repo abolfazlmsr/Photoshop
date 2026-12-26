@@ -171,6 +171,28 @@ pub fn composite_doc(session: &StudioSession, doc: &Document) -> Surface {
     artboards::composite(session, doc, |d| render::surface(session, d, Rect::new(0, 0, i32::MAX, i32::MAX)))
 }
 
+/// The document downscaled to at most `max_side` pixels on its longest side,
+/// without a retained full-resolution flat image. For a navigator, a thumbnail, or
+/// the first picture of a large document on a phone.
+pub fn composite_preview(session: &StudioSession, max_side: u32) -> Surface {
+    if artboards::live(session, &session.doc).is_empty() {
+        return render::preview(session, &session.doc, max_side);
+    }
+    let full = composite_output(session);
+    let scale = (max_side.max(1) as f64 / full.w.max(full.h).max(1) as f64).min(1.0);
+    let (ow, oh) = (((full.w as f64 * scale).round() as u32).max(1), ((full.h as f64 * scale).round() as u32).max(1));
+    let mut out = Surface::blank(ow, oh);
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy) = (x as u64 * full.w as u64 / ow as u64, y as u64 * full.h as u64 / oh as u64);
+            let from = (sy as usize * full.w as usize + sx as usize) * 4;
+            let to = (y as usize * ow as usize + x as usize) * 4;
+            out.data[to..to + 4].copy_from_slice(&full.data[from..from + 4]);
+        }
+    }
+    out
+}
+
 /// Flattens the document in 32-bit floating point. Documents with 16 or 32 bits per channel
 /// use this function for export and color conversion.
 ///

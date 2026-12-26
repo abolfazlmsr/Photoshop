@@ -12,6 +12,14 @@ use crate::studio5::descriptor::{Descriptor, Item};
 
 /// The largest side of a pattern that the engine draws.
 const MAX_SIDE: usize = 16_384;
+/// The largest total size of all decoded pattern tiles. A pattern block is small in the
+/// file even when its tile is huge (PackBits), so without a budget one pattern could
+/// allocate a gigabyte on a phone. Tiles past the budget keep their id and name and
+/// lose only their pixels.
+#[cfg(target_os = "android")]
+const TILE_BUDGET: u64 = 16 << 20;
+#[cfg(not(target_os = "android"))]
+const TILE_BUDGET: u64 = 256 << 20;
 /// The number of color channels in the array list of each file from Photoshop.
 const CHANNELS: usize = 24;
 
@@ -25,6 +33,11 @@ pub struct Pattern {
 
 /// Reads all patterns of a block. Damaged data ends the list.
 pub fn parse(data: &[u8]) -> Vec<Pattern> {
+    parse_with_budget(data, &mut { TILE_BUDGET })
+}
+
+/// [`parse`] with a shared budget for the decoded tiles, in bytes.
+pub fn parse_with_budget(data: &[u8], budget: &mut u64) -> Vec<Pattern> {
     let mut out = Vec::new();
     let mut r = Reader::new(data);
     while r.remaining() > 12 {
@@ -33,7 +46,7 @@ pub fn parse(data: &[u8]) -> Vec<Pattern> {
         // The specification says that patterns start at a multiple of 4.
         let pad = n.next_multiple_of(4) - n;
         let _ = r.skip(pad.min(r.remaining()));
-        match read(body) {
+        match read(body, budget) {
             Ok(p) => out.push(p),
             Err(_) => break,
         }
@@ -41,7 +54,7 @@ pub fn parse(data: &[u8]) -> Vec<Pattern> {
     out
 }
 
-fn read(body: &[u8]) -> Result<Pattern, String> {
+fn read(body: &[u8], budget: &mut u64) -> Result<Pattern, String> {
     let mut r = Reader::new(body);
     if r.u32()? != 1 {
         return Err("the version of the pattern is unknown".into());
@@ -55,17 +68,23 @@ fn read(body: &[u8]) -> Result<Pattern, String> {
         palette = r.take(768)?.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         r.skip(4)?;
     }
-    let tile = mode.and_then(|m| read_tile(&mut r, m, palette).ok()).map(Arc::new);
+    let tile = mode.and_then(|m| read_tile(&mut r, m, palette, budget).ok()).map(Arc::new);
     Ok(Pattern { id, name, tile })
 }
 
-fn read_tile(r: &mut Reader, mode: Mode, palette: Vec<[u8; 3]>) -> Result<Surface, String> {
+fn read_tile(r: &mut Reader, mode: Mode, palette: Vec<[u8; 3]>, budget: &mut u64) -> Result<Surface, String> {
     r.skip(8)?;
     let area = Rect::read(r)?;
     let (w, h) = (area.width(), area.height());
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err("the size of the pattern is not valid".into());
     }
+    // Charge the tile and its channel planes before decoding any of them.
+    let cost = (w as u64).saturating_mul(h as u64).saturating_mul(8);
+    if cost > *budget {
+        return Err("the pattern is too large".into());
+    }
+    *budget -= cost;
     let channels = r.u32()? as usize;
     let mut planes: Vec<Vec<u8>> = Vec::new();
     let mut depth = 8;
@@ -162,7 +181,8 @@ pub struct Patterns {
 
 impl Patterns {
     pub fn read<'a>(blocks: impl Iterator<Item = &'a Blob>) -> Self {
-        let list: Vec<Pattern> = blocks.flat_map(|b| parse(b)).collect();
+        let mut budget = TILE_BUDGET;
+        let list: Vec<Pattern> = blocks.flat_map(|b| parse_with_budget(b, &mut budget)).collect();
         Self { known: list.len(), list }
     }
 
@@ -257,6 +277,16 @@ mod tests {
                 let _ = parse(&bad);
             }
         }
+    }
+
+    #[test]
+    fn a_tile_past_the_budget_keeps_its_name_without_pixels() {
+        let data = write("id-1", "big", &tile(0));
+        let mut budget = 10;
+        let list = parse_with_budget(&data, &mut budget);
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].tile.is_none()), (1, "big", true));
+        let mut budget = 1 << 20;
+        assert!(parse_with_budget(&data, &mut budget)[0].tile.is_some());
     }
 
     #[test]

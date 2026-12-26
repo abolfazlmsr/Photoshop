@@ -849,7 +849,10 @@ impl Entry {
 }
 
 static BUNDLED: LazyLock<Vec<Arc<Entry>>> = LazyLock::new(|| {
-    [TypeFont::InterRegular, TypeFont::InterMedium, TypeFont::InterSemiBold, TypeFont::JetBrainsMono]
+    // Includes the Vazirmatn faces: Inter and JetBrains Mono have no
+    // Arabic/Persian glyphs, so without a bundled Arabic font Persian text
+    // fell back to nothing on Android and drew tofu boxes.
+    TypeFont::ALL
         .iter()
         .filter_map(|f| FontFile::parse(FontBytes::Static(f.font_bytes()), 0).ok())
         .map(|f| Arc::new(Entry::from_font(f, Source::Bundled, None)))
@@ -870,6 +873,11 @@ pub fn system_directories() -> Vec<PathBuf> {
     } else if cfg!(target_os = "macos") {
         out.extend(["/System/Library/Fonts", "/Library/Fonts", "/Network/Library/Fonts"].map(PathBuf::from));
         out.extend(env("HOME").map(|d| d.join("Library/Fonts")));
+    } else if cfg!(target_os = "android") {
+        // Android keeps its fonts here, not in the Linux directories below;
+        // without these the fallback search found no system font at all on
+        // a phone (Noto Naskh Arabic, Roboto, ... live in /system/fonts).
+        out.extend(["/system/fonts", "/system_ext/fonts", "/product/fonts", "/data/fonts"].map(PathBuf::from));
     } else {
         let shared = env("XDG_DATA_DIRS")
             .map_or_else(|| vec![PathBuf::from("/usr/share"), PathBuf::from("/usr/local/share")], |v| std::env::split_paths(&v).collect());
@@ -888,6 +896,53 @@ pub fn system_directories() -> Vec<PathBuf> {
 fn is_font_path(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc")
+}
+
+/// The system font files worth reading on Android, in priority order.
+///
+/// `scan` reads every file it is given in full to learn its coverage, and
+/// /system/fonts on a phone holds hundreds of files, including multi-megabyte
+/// CJK and colour-emoji fonts. Reading all of them on the first fallback
+/// search would stall and spike memory on a low-end phone, for scripts the
+/// bundled fonts (Inter, JetBrains Mono, Vazirmatn) mostly cover already.
+/// So on Android only the usual text families are read, at most
+/// `MAX_ANDROID_SYSTEM_FILES` of them; an exotic OEM family named in a
+/// document may not be found there, which is the trade for a bounded scan.
+const ANDROID_FONT_PREFIXES: &[&str] = &[
+    "roboto",
+    "samsungsans",
+    "samsung",
+    "notonaskharabic",
+    "notosansarabic",
+    "notokufiarabic",
+    "notosanshebrew",
+    "notosansdevanagari",
+    "notosans",
+    "notoserif",
+    "droidsans",
+    "liberationsans",
+    "liberationserif",
+    "dejavusans",
+    "opensans",
+    "sourcehansans",
+    "notosanscjk",
+];
+const MAX_ANDROID_SYSTEM_FILES: usize = 64;
+
+pub(crate) fn limited_android_files(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let priority = |path: &Path| {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+        // Colour emoji and symbol fonts have no outlines to fall back to
+        // and are among the largest files in the directory.
+        if name.contains("emoji") || name.contains("symbols") {
+            return None;
+        }
+        ANDROID_FONT_PREFIXES.iter().position(|p| name.starts_with(p)).map(|rank| (rank, name))
+    };
+    files.retain(|f| priority(f).is_some());
+    files.sort_by_key(|f| priority(f).unwrap_or((usize::MAX, String::new())));
+    files.truncate(MAX_ANDROID_SYSTEM_FILES);
+    files
 }
 
 /// Finds the fonts in the directories. Damaged files and directories without access are not
@@ -910,6 +965,9 @@ fn scan(directories: &[PathBuf], io: &IoPolicy) -> Vec<Arc<Entry>> {
     }
     let mut seen = HashSet::new();
     files.retain(|f| seen.insert(f.clone()));
+    if cfg!(target_os = "android") {
+        files = limited_android_files(files);
+    }
     files
         .par_iter()
         .flat_map_iter(|path| {
@@ -1128,6 +1186,16 @@ impl Library {
         let wish = Wish { weight: like.weight, width: like.width, slanted: like.slanted };
         let score = |e: &Entry| {
             let name = key(&e.info.family);
+            // For Arabic/Persian the bundled Vazirmatn (and the usual system
+            // Arabic faces) come first: a general Latin font that happens to
+            // contain a few Arabic code points shapes them badly or not at
+            // all. The rank only orders fonts that cover the characters.
+            if script == Script::ARABIC {
+                let arabic = ["vazirmatn", "notonaskharabic", "notosansarabic", "notokufiarabic", "geeza", "tahoma", "arial", "segoeui"];
+                if let Some(rank) = arabic.iter().position(|g| name.starts_with(g)) {
+                    return wish.distance(&e.info) + rank as f32 * 10.0;
+                }
+            }
             // General text fonts first, then the other fonts. Fonts for symbols and icons are last.
             let general = [
                 "notosans",
@@ -1166,7 +1234,6 @@ impl Library {
             Some(e) => Some(e.clone()),
             None => {
                 let system = self.system();
-                let _ = script;
                 system.iter().filter(|e| covers(e)).min_by(|a, b| score(a).total_cmp(&score(b))).cloned()
             }
         }?;

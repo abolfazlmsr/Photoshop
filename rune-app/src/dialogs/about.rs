@@ -74,6 +74,7 @@ const OTHERS: &[(&str, &str, &str)] = &[
     ("Rune", "framework of the window", "MIT"),
     ("Inter", "font", "SIL OFL 1.1"),
     ("JetBrains Mono", "font", "SIL OFL 1.1"),
+    ("Vazirmatn", "font", "SIL OFL 1.1"),
     ("Lucide", "reference icons", "ISC and MIT"),
 ];
 

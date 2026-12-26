@@ -41,11 +41,21 @@ use crate::studio5::vector::layer::ShapeLayer;
 use crate::studio5::{AreaState, Chunk, smart, typography};
 use crate::text_engine::{TextAlign, TypeFont, TypeLayerSpec};
 
-/// The largest size of all decoded layers together.
+/// The largest retained size of a decoded document: layer pixels, deep buffers, user
+/// masks, vector masks, alpha channels and the selection together. Counting only the
+/// layers was the crash: everything around them (masks, the merged image, the history
+/// copy, the composite) multiplied the memory past what a phone gives one application.
+/// The other copies are bounded where they are made; this budget bounds what stays.
 #[cfg(target_os = "android")]
-const BUDGET: u64 = 450 << 20;
+pub const BUDGET: u64 = 450 << 20;
 #[cfg(not(target_os = "android"))]
-const BUDGET: u64 = 4 << 30;
+pub const BUDGET: u64 = 4 << 30;
+/// How far the transient peak of decoding one layer may pass [`BUDGET`]. The planes of
+/// the layer that is being decoded exist next to the retained document for a moment.
+#[cfg(target_os = "android")]
+const PEAK_SLACK: u64 = 64 << 20;
+#[cfg(not(target_os = "android"))]
+const PEAK_SLACK: u64 = 1 << 30;
 
 /// Everything in a file that the session has a place for.
 pub struct Import {
@@ -84,6 +94,12 @@ pub struct Import {
     pub dividers: HashMap<u32, usize>,
     /// Layers that are in the file only as the merged image.
     pub flat: bool,
+    /// The layers were left out because they pass the memory budget; only the merged
+    /// image was opened. The caller must not keep the original file for a later
+    /// byte-preserving export, because that export would decode the layers again.
+    pub merged_fallback: bool,
+    /// The retained-memory estimate of the complete layered document, in bytes.
+    pub estimate_bytes: u64,
     /// The color settings changed the colors when the file opened.
     pub converted: bool,
     pub warnings: Vec<String>,
@@ -171,6 +187,113 @@ fn flag(rec: &LayerRecord, key: &[u8; 4], default: u32) -> u32 {
     rec.blocks.block(key).and_then(|d| Reader::new(d).u32().ok()).unwrap_or(default)
 }
 
+/// What opening a file will retain, estimated from the parsed model before any pixel
+/// is decoded. Every full-canvas buffer counts: layer pixels and deep buffers, user
+/// masks, vector masks, alpha channels and the selection. `transient` is the largest
+/// extra allocation while one layer decodes (its channel planes next to the document).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Estimate {
+    pub layers: u64,
+    pub masks: u64,
+    pub vector_masks: u64,
+    pub alpha_channels: u64,
+    pub selection: u64,
+    pub transient: u64,
+    /// Retained bytes of the merged image alone, for the fallback decision.
+    pub merged: u64,
+    pub records: usize,
+}
+
+impl Estimate {
+    pub fn retained(&self) -> u64 {
+        self.layers
+            .saturating_add(self.masks)
+            .saturating_add(self.vector_masks)
+            .saturating_add(self.alpha_channels)
+            .saturating_add(self.selection)
+    }
+
+    pub fn peak(&self) -> u64 {
+        self.retained().saturating_add(self.transient)
+    }
+
+    fn fits(&self, budget: u64) -> bool {
+        self.retained() <= budget && self.peak() <= budget.saturating_add(PEAK_SLACK)
+    }
+}
+
+/// Retained bytes for one pixel: RGBA, plus a float buffer above 8 bits.
+fn pixel_bytes(depth: u16) -> u64 {
+    if depth > 8 { 20 } else { 4 }
+}
+
+fn canvas_rect(w: u32, h: u32) -> Rect {
+    Rect::new(0, 0, w as i32, h as i32)
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    Rect { top: a.top.max(b.top), left: a.left.max(b.left), bottom: a.bottom.min(b.bottom), right: a.right.min(b.right) }
+}
+
+/// True when the record's pixels are decoded. Groups, adjustment layers and fill
+/// layers without a stroke keep no pixels, exactly as in `read_record`.
+fn decodes_pixels(rec: &LayerRecord) -> bool {
+    if matches!(section(rec), 1 | 2) {
+        return false;
+    }
+    if matches!(Adjustment::read(&rec.blocks), Some(Ok(_))) {
+        return false;
+    }
+    let stroked = rec.blocks.block(b"vstk").and_then(|d| Descriptor::parse_versioned(d).ok()).and_then(|d| d.0.bool("strokeEnabled"));
+    !(fill_block(rec).is_some() && stroked != Some(true))
+}
+
+/// Estimates the memory of the layered document. With `clip`, layer pixels outside
+/// the canvas are left out (the reduced-open degradation).
+pub fn estimate(file: &File, clip: bool) -> Estimate {
+    let head = &file.header;
+    let (w, h) = (head.width, head.height);
+    let canvas = w as u64 * h as u64;
+    let colors = head.mode.colors(head.channels);
+    let transparent = file.layer_info().is_some_and(|l| l.merged_alpha);
+    let alpha = (head.channels as usize).saturating_sub(colors + transparent as usize) as u64;
+    let mut out = Estimate {
+        alpha_channels: alpha.saturating_mul(canvas),
+        selection: canvas,
+        merged: canvas.saturating_mul(pixel_bytes(head.depth)).saturating_add(alpha.saturating_mul(canvas)).saturating_add(canvas),
+        ..Default::default()
+    };
+    let depth_bytes = (head.depth as u64 / 8).max(1);
+    for rec in file.records() {
+        if section(rec) == 3 {
+            continue;
+        }
+        out.records += 1;
+        if decodes_pixels(rec) && !rec.rect.is_empty() {
+            let rect = if clip || rec.rect.width() > MAX_DIM as usize || rec.rect.height() > MAX_DIM as usize {
+                intersect(rec.rect, canvas_rect(w, h))
+            } else {
+                rec.rect
+            };
+            let area = rect.width() as u64 * rect.height() as u64;
+            out.layers = out.layers.saturating_add(area.saturating_mul(pixel_bytes(head.depth)));
+            // The RGB 8-bit path scatters one plane at a time into the RGBA buffer;
+            // other modes hold all color planes and the transparency plane together.
+            let planes = if head.depth == 8 && head.mode == Mode::Rgb { 1 } else { colors as u64 + 1 };
+            let full_area = rec.rect.width() as u64 * rec.rect.height() as u64;
+            out.transient = out.transient.max(full_area.saturating_mul(planes).saturating_mul(depth_bytes));
+        }
+        let info = rec.mask.as_ref().map(|m| MaskInfo::parse(m)).unwrap_or_default();
+        if info.present && (rec.channel(-2).is_some() || rec.channel(-3).is_some()) {
+            out.masks = out.masks.saturating_add(canvas);
+        }
+        if vector_path(rec).is_some() {
+            out.vector_masks = out.vector_masks.saturating_add(canvas);
+        }
+    }
+    out
+}
+
 /// One channel of the merged image or of a mask with 8 bits.
 pub fn to_mask(plane: &[u8], depth: u16) -> Vec<u8> {
     match depth {
@@ -180,8 +303,17 @@ pub fn to_mask(plane: &[u8], depth: u16) -> Vec<u8> {
     }
 }
 
+/// [`to_mask`] without copying an 8-bit plane.
+fn to_mask_owned(plane: Vec<u8>, depth: u16) -> Vec<u8> {
+    if depth == 8 { plane } else { to_mask(&plane, depth) }
+}
+
 /// The values of a mask in the complete document.
-fn expand(plane: &[u8], rect: Rect, default: u8, w: u32, h: u32) -> Mask8 {
+fn expand(plane: Vec<u8>, rect: Rect, default: u8, w: u32, h: u32) -> Mask8 {
+    // A mask that already covers the canvas is the mask; no second full-canvas copy.
+    if rect == canvas_rect(w, h) && plane.len() == w as usize * h as usize {
+        return Mask8 { w, h, data: plane };
+    }
     let mut m = Mask8::new(w, h, default);
     let (left, right) = (rect.left.clamp(0, w as i32), rect.right.clamp(0, w as i32));
     if left < right {
@@ -317,9 +449,47 @@ fn read_comps(file: &File, out: &Import) -> Comps {
 
 /// The planes of a layer record: the colors, then the transparency.
 pub fn decode_planes(file: &File, rec: &LayerRecord) -> Result<(Vec<Option<Vec<u8>>>, Option<Vec<u8>>), String> {
+    decode_planes_clipped(file, rec, rec.rect)
+}
+
+/// The planes of a layer record cut to `clip`, a rectangle inside the layer rectangle.
+/// Rows outside the clip are never decoded, and columns outside it are dropped row by
+/// row, so a layer far larger than the canvas does not allocate its full size first.
+fn decode_planes_clipped(file: &File, rec: &LayerRecord, clip: Rect) -> Result<(Vec<Option<Vec<u8>>>, Option<Vec<u8>>), String> {
     let (h, wide) = (&file.header, file.header.version.wide());
     let (rw, rh) = (rec.rect.width(), rec.rect.height());
-    let get = |id: i16| rec.channel(id).map(|c| codec::decode_with_code(&c.data, rw, rh, h.depth, wide)).transpose();
+    let get = |id: i16| {
+        rec.channel(id)
+            .map(|c| {
+                if clip == rec.rect {
+                    codec::decode_with_code(&c.data, rw, rh, h.depth, wide)
+                } else {
+                    let (y0, y1) = ((clip.top - rec.rect.top) as usize, (clip.bottom - rec.rect.top) as usize);
+                    let rows = codec::decode_rows_with_code(&c.data, rw, rh, h.depth, wide, |y| (y0..y1).contains(&y))?;
+                    let stride = codec::row_bytes(rw, h.depth);
+                    let unit = codec::row_bytes(1, h.depth).max(1);
+                    let (x0, x1) = ((clip.left - rec.rect.left) as usize * unit, (clip.right - rec.rect.left) as usize * unit);
+                    if h.depth == 1 {
+                        // Packed bits cannot be cut by columns; the caller only clips
+                        // above 8 bits or in the reduced-open path, where the row cut
+                        // already bounded the allocation. Keep the full rows and let
+                        // the crop after conversion take the columns.
+                        return Ok(rows);
+                    }
+                    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0));
+                    for row in rows.chunks_exact(stride) {
+                        out.extend_from_slice(&row[x0..x1]);
+                    }
+                    Ok(out)
+                }
+            })
+            .transpose()
+    };
+    // On a phone the channels decode one after another: in parallel they multiply the
+    // transient planes and the thread stacks for no wall-clock gain worth an OOM kill.
+    #[cfg(target_os = "android")]
+    let colors = (0..h.mode.colors(h.channels) as i16).map(get).collect::<Result<Vec<_>, String>>()?;
+    #[cfg(not(target_os = "android"))]
     let colors = (0..h.mode.colors(h.channels) as i16).into_par_iter().map(get).collect::<Result<Vec<_>, String>>()?;
     Ok((colors, get(-1)?))
 }
@@ -331,6 +501,8 @@ struct Context<'a> {
     light: Light,
     w: u32,
     h: u32,
+    /// Leave out layer pixels outside the canvas (the reduced-open degradation).
+    clip: bool,
 }
 
 /// The parts of one layer.
@@ -399,6 +571,25 @@ pub fn base_fill(fill: &EffectFill) -> FillSpec {
     }
 }
 
+/// Decodes an 8-bit RGB layer one channel plane at a time into its RGBA buffer, so
+/// the transient memory is one plane instead of all planes plus the converted copy.
+fn scatter_rgb8(file: &File, rec: &LayerRecord) -> Result<Vec<u8>, String> {
+    let (rw, rh) = (rec.rect.width(), rec.rect.height());
+    let mut rgba = vec![0u8; rw * rh * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    for id in [0i16, 1, 2, -1] {
+        let Some(channel) = rec.channel(id) else { continue };
+        let plane = codec::decode_with_code(&channel.data, rw, rh, 8, file.header.version.wide())?;
+        let at = if id < 0 { 3 } else { id as usize };
+        for (px, v) in rgba.chunks_exact_mut(4).zip(&plane) {
+            px[at] = *v;
+        }
+    }
+    Ok(rgba)
+}
+
 fn read_record(cx: &Context, rec: &LayerRecord, id: u32, full_size: bool) -> Result<Part, String> {
     let head = &cx.file.header;
     let title = name(rec);
@@ -464,29 +655,43 @@ fn read_record(cx: &Context, rec: &LayerRecord, id: u32, full_size: bool) -> Res
                 layer.pixels = Surface::new(cx.w, cx.h, Rgba8::transparent());
             }
         } else {
-            // A layer with damaged pixels is empty. The writer keeps its bytes, so nothing gets lost.
-            let (colors, alpha) = decode_planes(cx.file, rec).unwrap_or_else(|e| {
-                warning = Some(format!("The pixels of the layer \"{title}\" are damaged, so it is empty: {e}."));
-                (Vec::new(), Some(vec![0; codec::row_bytes(r.width(), head.depth) * r.height()]))
-            });
-            let p = cx.space.to_pixels(&colors, alpha.as_deref(), r.width() * r.height(), r.width(), head.depth);
             // A layer larger than the limit of the editor keeps the part on the canvas.
-            let c = if r.width() > MAX_DIM as usize || r.height() > MAX_DIM as usize {
+            // In the reduced-open path every layer does, so off-canvas pixels are
+            // never decoded at all.
+            let oversize = r.width() > MAX_DIM as usize || r.height() > MAX_DIM as usize;
+            if oversize {
                 warning = Some(format!("The layer \"{title}\" is larger than the editor permits. It shows only the part on the canvas."));
-                Rect {
-                    left: r.left.clamp(0, cx.w as i32),
-                    top: r.top.clamp(0, cx.h as i32),
-                    right: r.right.clamp(0, cx.w as i32),
-                    bottom: r.bottom.clamp(0, cx.h as i32),
-                }
-            } else {
-                r
-            };
+            }
+            let c = if cx.clip || oversize { intersect(r, canvas_rect(cx.w, cx.h)) } else { r };
             if !c.is_empty() {
                 (layer.offset_x, layer.offset_y) = (c.left, c.top);
-                layer.pixels = Surface::new(c.width() as u32, c.height() as u32, Rgba8::transparent());
-                layer.pixels.data = crop(p.rgba, r, c);
-                deep = p.deep.map(|d| DeepBuffer { w: c.width() as u32, h: c.height() as u32, rgba: Arc::new(crop(d, r, c)) });
+                let (rgba, deep_data) = if c == r && head.depth == 8 && head.mode == Mode::Rgb {
+                    // The common case: scatter one channel plane at a time into the
+                    // RGBA buffer. Holding all planes plus the RGBA copy doubles the
+                    // transient memory of every layer.
+                    (scatter_rgb8(cx.file, rec).unwrap_or_else(|e| {
+                        warning = Some(format!("The pixels of the layer \"{title}\" are damaged, so it is empty: {e}."));
+                        vec![0; r.width() * r.height() * 4]
+                    }), None)
+                } else {
+                    // A layer with damaged pixels is empty. The writer keeps its bytes, so nothing gets lost.
+                    let clipped = c != r && head.depth > 1;
+                    let decoded = if clipped { decode_planes_clipped(cx.file, rec, c) } else { decode_planes(cx.file, rec) };
+                    let (colors, alpha) = decoded.unwrap_or_else(|e| {
+                        warning = Some(format!("The pixels of the layer \"{title}\" are damaged, so it is empty: {e}."));
+                        let (w, h) = if clipped { (c.width(), c.height()) } else { (r.width(), r.height()) };
+                        (Vec::new(), Some(vec![0; codec::row_bytes(w, head.depth) * h]))
+                    });
+                    let (w, h) = if clipped { (c.width(), c.height()) } else { (r.width(), r.height()) };
+                    let p = cx.space.to_pixels(&colors, alpha.as_deref(), w * h, w, head.depth);
+                    if clipped {
+                        (p.rgba, p.deep)
+                    } else {
+                        (crop(p.rgba, r, c), p.deep.map(|d| crop(d, r, c)))
+                    }
+                };
+                layer.pixels = Surface { w: c.width() as u32, h: c.height() as u32, fmt: layer.pixels.fmt, data: rgba };
+                deep = deep_data.map(|d| DeepBuffer { w: c.width() as u32, h: c.height() as u32, rgba: Arc::new(d) });
             }
         }
     }
@@ -503,16 +708,33 @@ fn read_record(cx: &Context, rec: &LayerRecord, id: u32, full_size: bool) -> Res
         && (real.is_some() || mask_flags & flags::FROM_VECTOR == 0 || vector_block(rec).is_none())
         && let Some(c) = rec.channel(channel)
     {
-        let m = if rect.is_empty() {
-            Mask8::new(cx.w, cx.h, default)
+        // A damaged or oversized mask must not refuse the whole file: the layer
+        // opens without its mask, with a warning, like damaged pixels do. Only the
+        // rows on the canvas are decoded, however large the mask rectangle claims.
+        let decoded = if rect.is_empty() {
+            Ok(Mask8::new(cx.w, cx.h, default))
         } else {
-            check_size(rect, head.depth)?;
-            let plane = codec::decode_with_code(&c.data, rect.width(), rect.height(), head.depth, head.version.wide())
-                .map_err(|e| format!("the mask of the layer \"{title}\": {e}"))?;
-            expand(&to_mask(&plane, head.depth), rect, default, cx.w, cx.h)
+            let on_canvas = intersect(rect, canvas_rect(cx.w, cx.h));
+            if on_canvas.is_empty() {
+                Ok(Mask8::new(cx.w, cx.h, default))
+            } else {
+                let (y0, y1) = ((on_canvas.top - rect.top) as usize, (on_canvas.bottom - rect.top) as usize);
+                codec::decode_rows_with_code(&c.data, rect.width(), rect.height(), head.depth, head.version.wide(), |y| (y0..y1).contains(&y))
+                    .map(|plane| {
+                        let rows = Rect { top: on_canvas.top, bottom: on_canvas.bottom, ..rect };
+                        expand(to_mask_owned(plane, head.depth), rows, default, cx.w, cx.h)
+                    })
+            }
         };
-        (layer.has_mask, layer.mask) = (true, m);
-        layer.flags.mask_enabled = mask_flags & flags::DISABLED == 0;
+        match decoded {
+            Ok(m) => {
+                (layer.has_mask, layer.mask) = (true, m);
+                layer.flags.mask_enabled = mask_flags & flags::DISABLED == 0;
+            }
+            Err(e) => {
+                warning = Some(format!("The mask of the layer \"{title}\" is damaged, so the layer has no mask: {e}."));
+            }
+        }
     }
     let mut vector = None;
     if let Some((path, inverted)) = vector_path(rec) {
@@ -568,11 +790,6 @@ fn crop<T: Copy>(px: Vec<T>, from: Rect, to: Rect) -> Vec<T> {
     out
 }
 
-fn check_size(r: Rect, depth: u16) -> Result<u64, String> {
-    let n = r.width() as u64 * r.height() as u64 * if depth > 8 { 20 } else { 4 };
-    if n > BUDGET { Err("a layer is too large for this program".into()) } else { Ok(n) }
-}
-
 /// Photoshop mixes the merged image of a transparent document with white. This function gives the colors of the document.
 /// `neutral` is for the channels a and b of Lab, where white has the value in the middle.
 fn remove_white(plane: &mut [u8], alpha: &[u8], neutral: bool, depth: u16) {
@@ -601,14 +818,86 @@ fn remove_white(plane: &mut [u8], alpha: &[u8], neutral: bool, depth: u16) {
     });
 }
 
+/// Splits concatenated planes of `size` bytes each, from the back so the peak is the
+/// whole buffer plus one plane, not twice the whole buffer.
+fn split_planes(mut all: Vec<u8>, size: usize) -> Vec<Vec<u8>> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut planes = Vec::with_capacity(all.len() / size);
+    while all.len() > size {
+        planes.push(all.split_off(all.len() - size));
+    }
+    if !all.is_empty() {
+        planes.push(all);
+    }
+    planes.reverse();
+    planes
+}
+
 /// The planes of the merged image with 8, 16 or 32 bits.
 pub fn merged_planes(file: &File) -> Result<Vec<Vec<u8>>, String> {
     let h = &file.header;
     let (w, rows) = (h.width as usize, h.height as usize);
     let all = codec::decode_with_code(&file.image, w, rows * h.channels as usize, h.depth, h.version.wide())
         .map_err(|e| format!("the merged image: {e}"))?;
-    let size = codec::row_bytes(w, h.depth) * rows;
-    Ok(all.chunks_exact(size.max(1)).map(<[u8]>::to_vec).collect())
+    Ok(split_planes(all, codec::row_bytes(w, h.depth) * rows))
+}
+
+/// Only the planes from channel `first` on: the alpha and spot channels of a layered
+/// file. The color planes of the merged image are never decoded, which matters for
+/// every transparent PSD (its header has one channel more than the color count).
+fn merged_extra_planes(file: &File, first: usize) -> Result<Vec<Vec<u8>>, String> {
+    let h = &file.header;
+    let (w, rows) = (h.width as usize, h.height as usize);
+    if first >= h.channels as usize {
+        return Ok(Vec::new());
+    }
+    let all = codec::decode_rows_with_code(&file.image, w, rows * h.channels as usize, h.depth, h.version.wide(), |y| y >= first * rows)
+        .map_err(|e| format!("the merged image: {e}"))?;
+    Ok(split_planes(all, codec::row_bytes(w, h.depth) * rows))
+}
+
+/// A downscaled picture of the merged image, for a preview before (or instead of)
+/// decoding the layers. Only the sampled rows are decoded, so the peak memory is a
+/// few megabytes even for a huge canvas. The longest side is at most `max_side`.
+pub fn merged_preview(file: &File, max_side: u32) -> Result<Surface, String> {
+    let head = &file.header;
+    let (w, h) = (head.width.max(1), head.height.max(1));
+    let scale = (max_side.max(1) as f64 / w.max(h) as f64).min(1.0);
+    let (ow, oh) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
+    let sampled: Vec<bool> = {
+        let mut keep = vec![false; h as usize];
+        for y in 0..oh {
+            keep[(y as u64 * h as u64 / oh as u64) as usize] = true;
+        }
+        keep
+    };
+    let rows = h as usize;
+    let all = codec::decode_rows_with_code(&file.image, w as usize, rows * head.channels as usize, head.depth, head.version.wide(), |y| {
+        sampled[y % rows]
+    })
+    .map_err(|e| format!("the merged image: {e}"))?;
+    let mut planes = split_planes(all, codec::row_bytes(w as usize, head.depth) * oh as usize);
+    let colors = head.mode.colors(head.channels);
+    let transparent = file.layer_info().is_some_and(|l| l.merged_alpha);
+    let alpha = if transparent && planes.len() > colors { Some(planes.remove(colors)) } else { None };
+    let mut color: Vec<Option<Vec<u8>>> = planes.into_iter().take(colors).map(Some).collect();
+    if let Some(alpha) = &alpha {
+        color.iter_mut().flatten().enumerate().for_each(|(c, p)| remove_white(p, alpha, head.mode == Mode::Lab && c > 0, head.depth));
+    }
+    let space = space(file);
+    let p = space.to_pixels(&color, alpha.as_deref(), w as usize * oh as usize, w as usize, head.depth);
+    // Sample the columns down to the preview width.
+    let mut data = vec![0u8; ow as usize * oh as usize * 4];
+    for y in 0..oh as usize {
+        for x in 0..ow as usize {
+            let sx = x * w as usize / ow as usize;
+            let from = (y * w as usize + sx) * 4;
+            data[(y * ow as usize + x) * 4..][..4].copy_from_slice(&p.rgba[from..from + 4]);
+        }
+    }
+    Ok(Surface { w: ow, h: oh, fmt: crate::rt_core::color::PixelFormat::rgba8(), data })
 }
 
 /// Converts a file without the color settings of a session.
@@ -618,15 +907,60 @@ pub fn import(file: &File, merged_only: bool) -> Result<Import, String> {
 
 /// Converts a file. With `merged_only` the document has one layer with the merged image.
 pub fn import_with(file: &File, merged_only: bool, session: Option<&StudioSession>) -> Result<Import, String> {
+    import_with_budget(file, merged_only, session, BUDGET)
+}
+
+/// [`import_with`] with an explicit retained-memory budget. When the layered
+/// document passes the budget, the open degrades instead of failing or being killed:
+/// first layer pixels outside the canvas are left out, then only the merged image
+/// opens (with a warning), and only when even that passes the budget does the open
+/// refuse, with the numbers in the message.
+pub fn import_with_budget(file: &File, merged_only: bool, session: Option<&StudioSession>, budget: u64) -> Result<Import, String> {
     let head = &file.header;
     let (w, h) = (head.width, head.height);
     if w > MAX_DIM || h > MAX_DIM {
         return Err(format!("The image has {w} x {h} pixels. This program can edit up to {MAX_DIM} x {MAX_DIM} pixels."));
     }
+    let est = estimate(file, false);
+    let mut merged_only = merged_only;
+    let mut clip = false;
+    let mut fallback_warning = None;
+    if !merged_only && !est.fits(budget) {
+        let clipped = estimate(file, true);
+        if clipped.fits(budget) && clipped.retained() < est.retained() {
+            clip = true;
+            fallback_warning = Some(format!(
+                "The layers need {} MB of memory, more than the {} MB limit, so pixels outside the canvas were left out.",
+                est.retained() >> 20,
+                budget >> 20
+            ));
+        } else if est.merged <= budget {
+            merged_only = true;
+            fallback_warning = Some(format!(
+                "The {} layers need {} MB of memory, more than the {} MB limit, so only the merged image was opened. The layers are not loaded.",
+                est.records,
+                est.retained() >> 20,
+                budget >> 20
+            ));
+        } else {
+            return Err(format!(
+                "The picture is {w} x {h} and its layers need {} MB of memory; even the merged image needs {} MB. The limit is {} MB, so the file cannot open on this device.",
+                est.retained() >> 20,
+                est.merged >> 20,
+                budget >> 20
+            ));
+        }
+    }
+    if merged_only && est.merged > budget {
+        return Err(format!(
+            "The picture is {w} x {h} and even its merged image needs {} MB of memory. The limit is {} MB, so the file cannot open on this device.",
+            est.merged >> 20,
+            budget >> 20
+        ));
+    }
     if let Some(damage) = file.layers.damage.as_ref().filter(|_| !merged_only) {
         return Err(format!("The layers of the file are damaged: {damage}. The command file.openPsdMerged can open the merged image."));
     }
-    check_size(Rect::new(0, 0, w as i32, h as i32), head.depth)?;
     let mut space = space(file);
     if head.mode == Mode::Cmyk {
         space.press = session.and_then(|s| press(file.resources.get(1039).map(|d| &d[..]), s));
@@ -658,8 +992,10 @@ pub fn import_with(file: &File, merged_only: bool, session: Option<&StudioSessio
         records: HashMap::new(),
         dividers: HashMap::new(),
         flat: false,
+        merged_fallback: merged_only && fallback_warning.is_some(),
+        estimate_bytes: est.retained(),
         converted: false,
-        warnings: Vec::new(),
+        warnings: fallback_warning.into_iter().collect(),
     };
     let doc = &mut out.doc;
     (doc.w, doc.h) = (w, h);
@@ -703,19 +1039,13 @@ pub fn import_with(file: &File, merged_only: bool, session: Option<&StudioSessio
         }
     }
     let content: Vec<usize> = (0..records.len()).filter(|i| section(&records[*i]) != 3).collect();
-    let mut total = 0u64;
-    for i in &content {
-        total = total.saturating_add(check_size(records[*i].rect, head.depth)?);
-    }
     let pixel_size = w as u64 * h as u64;
-    let empty = content.iter().filter(|i| records[**i].rect.is_empty()).count() as u64;
-    let masks = content.iter().filter(|i| records[**i].mask.as_ref().is_some_and(|m| !m.is_empty())).count() as u64;
-    total = total.saturating_add(masks * pixel_size);
-    if total > BUDGET {
-        return Err(format!("The layers need {} MB of memory. The limit is {} MB.", total >> 20, BUDGET >> 20));
-    }
-    let full_size = total + empty * pixel_size * 4 <= BUDGET;
-    let cx = Context { file, space, patterns: patterns(file), light: light(file), w, h };
+    let empty = content.iter().filter(|i| records[**i].rect.is_empty() && decodes_pixels(&records[**i])).count() as u64;
+    // Empty raster layers get a full-canvas surface only when the budget has room;
+    // otherwise they stay 1x1 and grow when painted.
+    let retained = if clip { estimate(file, true).retained() } else { est.retained() };
+    let full_size = retained.saturating_add(empty.saturating_mul(pixel_size).saturating_mul(4)) <= budget;
+    let cx = Context { file, space, patterns: patterns(file), light: light(file), w, h, clip };
     // On a phone, decoding every layer at once multiplies the peak
     // memory and gets the application killed; one layer at a time.
     #[cfg(target_os = "android")]
@@ -747,38 +1077,42 @@ pub fn import_with(file: &File, merged_only: bool, session: Option<&StudioSessio
 
     let colors = head.mode.colors(head.channels);
     let transparent = file.layer_info().is_some_and(|l| l.merged_alpha);
-    let planes = if out.doc.layers.is_empty() {
-        Some(merged_planes(file)?)
-    } else if head.channels as usize > colors {
-        // The layers are correct without the merged image, so only the alpha channels are lost.
-        merged_planes(file).map_err(|e| out.warnings.push(format!("The alpha channels cannot be read: {e}."))).ok()
-    } else {
-        None
-    };
+    let first_alpha = colors + transparent as usize;
+    // The alpha and spot channels, without decoding the merged color planes of a
+    // layered file. The layers are correct without them, so a failure is a warning.
+    let mut extra: Vec<Vec<u8>> = Vec::new();
     if out.doc.layers.is_empty() {
-        let planes = planes.as_ref().ok_or("the file has no image")?;
-        let alpha = planes.get(colors).filter(|_| transparent);
-        let mut color: Vec<Option<Vec<u8>>> = planes.iter().take(colors).cloned().map(Some).collect();
-        if let Some(alpha) = alpha {
+        let mut planes = merged_planes(file)?;
+        if planes.is_empty() {
+            return Err("the file has no image".into());
+        }
+        let alpha = if transparent && planes.len() > colors { Some(planes.remove(colors)) } else { None };
+        extra = planes.split_off(colors.min(planes.len()));
+        let mut color: Vec<Option<Vec<u8>>> = planes.into_iter().map(Some).collect();
+        if let Some(alpha) = &alpha {
             color.iter_mut().flatten().enumerate().for_each(|(c, p)| remove_white(p, alpha, head.mode == Mode::Lab && c > 0, head.depth));
         }
-        let p = cx.space.to_pixels(&color, alpha.map(Vec::as_slice), w as usize * h as usize, w as usize, head.depth);
+        let p = cx.space.to_pixels(&color, alpha.as_deref(), w as usize * h as usize, w as usize, head.depth);
+        drop(color);
+        drop(alpha);
         let mut l = Layer::new_raster(1, b"Background", w, h, Rgba8::transparent());
         l.pixels.data = p.rgba;
         out.deep.extend(p.deep.map(|d| (1, DeepBuffer { w, h, rgba: Arc::new(d) })));
         out.doc.layers.push(l);
         out.flat = true;
+    } else if head.channels as usize > first_alpha {
+        extra = merged_extra_planes(file, first_alpha)
+            .map_err(|e| out.warnings.push(format!("The alpha channels cannot be read: {e}.")))
+            .unwrap_or_default();
     }
     let top = out.doc.layers.iter().rposition(|l| l.kind != LayerKind::Group).unwrap_or(0);
     let selected = file.resources.get(1024).and_then(|d| Reader::new(d).u16().ok()).and_then(|v| ids.get(v as usize));
     out.doc.active_layer = selected.and_then(|id| out.doc.layers.iter().position(|l| l.id == *id)).unwrap_or(top);
-    if let Some(planes) = planes.filter(|_| head.depth > 1) {
+    if head.depth > 1 {
         let names = alpha_names(file);
-        let first = colors + transparent as usize;
-        for (i, p) in planes.into_iter().enumerate().skip(first) {
-            let name = names.get(i - first).cloned().unwrap_or_else(|| format!("Alpha {}", i - first + 1));
-            let mut mask = Mask8::new(w, h, 0);
-            mask.data = to_mask(&p, head.depth);
+        for (i, p) in extra.into_iter().enumerate() {
+            let name = names.get(i).cloned().unwrap_or_else(|| format!("Alpha {}", i + 1));
+            let mask = Mask8 { w, h, data: to_mask_owned(p, head.depth) };
             out.alpha_channels.push(AlphaChannel { name, mask, visible: false, tint: Rgba8::new(255, 0, 0, 128) });
         }
     }
@@ -870,6 +1204,11 @@ impl Import {
                 Err(e) => session.v5.psd.warnings.push(e),
             }
         }
+        // The warnings of the open belong where every open reports them, so the
+        // interface can show them; they used to stay in the PSD state, unseen.
+        if !session.v5.psd.warnings.is_empty() {
+            session.v5.project.open_warnings = Arc::new(session.v5.psd.warnings.clone());
+        }
     }
 
     /// Takes the document of a session that [`Import::apply`] and the other areas changed.
@@ -956,7 +1295,11 @@ fn add_types(session: &mut StudioSession, types: &HashMap<u32, TextModel>) {
 /// The document as it was directly after the user opened the file. Other areas also change the
 /// session when a file opens, for example its color profile, so this includes their work.
 pub fn baseline(session: &StudioSession, source: &super::Source) -> Result<Import, String> {
-    let mut out = import_with(&source.file, false, Some(session))?;
+    // The baseline must be the complete layered document; a merged fallback would
+    // compare against the wrong thing. The export decides beforehand whether the
+    // estimate leaves room for this second copy.
+    let budget = BUDGET.max(estimate(&source.file, false).retained());
+    let mut out = import_with_budget(&source.file, false, Some(session), budget)?;
     let profile = out.profile.clone();
     let mut s = StudioSession::new_blank("", 1, 1, Rgba8::transparent());
     s.v5 = session.v5.clone();

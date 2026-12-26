@@ -29,8 +29,21 @@ use crate::session::StudioSession;
 type Tile = (i32, i32);
 const N: usize = (TILE * TILE) as usize;
 const W: usize = TILE as usize;
-/// Tile rows that are processed together. This limits the memory for very large documents.
+/// Tile rows that are processed together at most. This limits the memory for very
+/// large documents: the group buffers and effect covers of a band stay alive for the
+/// whole band, so a fixed row count makes a wide document allocate in proportion to
+/// its width (9 rows of a 4000 px canvas is 288 float tiles per group level).
 const BAND: i32 = 9;
+/// Tiles per band at most. On a phone one group level of a band is then about
+/// 64 * 256 KB = 16 MB of transient float tiles, not 74 MB.
+#[cfg(target_os = "android")]
+const BAND_TILES: i32 = 64;
+#[cfg(not(target_os = "android"))]
+const BAND_TILES: i32 = 512;
+
+fn band_rows(grid_width: i32) -> i32 {
+    (BAND_TILES / grid_width.max(1)).clamp(1, BAND)
+}
 
 /// Results that the tiles of one band share.
 #[derive(Default)]
@@ -814,9 +827,10 @@ fn draw(session: &StudioSession, doc: &Document, region: Rect, deep: bool, mut s
     let cache = &session.v5.compositor.cache;
     let r = Renderer { scene: &scene, cache };
     let grid = region.tiles();
+    let rows = band_rows(grid.x1 - grid.x0);
     let mut y = grid.y0;
     while y < grid.y1 {
-        let band = Rect::new(grid.x0, y, grid.x1, (y + BAND).min(grid.y1));
+        let band = Rect::new(grid.x0, y, grid.x1, (y + rows).min(grid.y1));
         y = band.y1;
         let tiles: Vec<Tile> = each_tile(band).collect();
         let keys: Vec<u128> = tiles
@@ -896,6 +910,48 @@ pub fn surface(session: &StudioSession, doc: &Document, region: Rect) -> Surface
                 row.copy_from_slice(&px[s * 4..s * 4 + row.len()]);
             }
         });
+    });
+    out
+}
+
+/// Draws the document downscaled so its longest side is at most `max_side`, without
+/// retaining a full-resolution flat image: each band of tiles is sampled into the
+/// small result and dropped. The tile cache still serves unchanged tiles, so this
+/// is the screen-resolution composite for a navigator or a thumbnail.
+pub fn preview(session: &StudioSession, doc: &Document, max_side: u32) -> Surface {
+    let region = document_rect(doc);
+    let (w, h) = ((region.w() as i32).max(1), (region.h() as i32).max(1));
+    let scale = (max_side.max(1) as f64 / w.max(h) as f64).min(1.0);
+    let (ow, oh) = (((w as f64 * scale).round() as i32).max(1), ((h as f64 * scale).round() as i32).max(1));
+    let mut out = Surface::blank(ow as u32, oh as u32);
+    // Source coordinate -> output coordinate, -1 when the source pixel is not sampled.
+    let map = |n: i32, m: i32| {
+        let mut v = vec![-1i32; n as usize];
+        for o in 0..m {
+            v[(o as i64 * n as i64 / m as i64) as usize] = o;
+        }
+        v
+    };
+    let (mx, my) = (map(w, ow), map(h, oh));
+    draw(session, doc, region, false, |tiles| {
+        for (tile, item) in tiles {
+            let Item::Bytes(px) = item else { continue };
+            for y in tile.y0.max(0)..tile.y1.min(h) {
+                let oy = my[y as usize];
+                if oy < 0 {
+                    continue;
+                }
+                for x in tile.x0.max(0)..tile.x1.min(w) {
+                    let ox = mx[x as usize];
+                    if ox < 0 {
+                        continue;
+                    }
+                    let s = ((y - tile.y0) as usize * W + (x - tile.x0) as usize) * 4;
+                    let d = (oy as usize * ow as usize + ox as usize) * 4;
+                    out.data[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+        }
     });
     out
 }

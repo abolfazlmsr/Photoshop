@@ -614,8 +614,15 @@ fn vector_shape(ui: &Ui, l: &Layer, s: &ShapeLayer) -> El {
 
 // ---- Type layers ----
 
-const FONTS: [(TypeFont, &str); 4] =
-    [(TypeFont::InterRegular, "Inter Regular"), (TypeFont::InterMedium, "Inter Medium"), (TypeFont::InterSemiBold, "Inter Semi Bold"), (TypeFont::JetBrainsMono, "JetBrains Mono")];
+const FONTS: [(TypeFont, &str); 7] = [
+    (TypeFont::InterRegular, "Inter Regular"),
+    (TypeFont::InterMedium, "Inter Medium"),
+    (TypeFont::InterSemiBold, "Inter Semi Bold"),
+    (TypeFont::JetBrainsMono, "JetBrains Mono"),
+    (TypeFont::VazirmatnRegular, "Vazirmatn Regular"),
+    (TypeFont::VazirmatnMedium, "Vazirmatn Medium"),
+    (TypeFont::VazirmatnSemiBold, "Vazirmatn Semi Bold"),
+];
 
 fn type_layer(ui: &Ui, l: &Layer) -> El {
     let link = ui.action_btn("properties-character", &icons::CHARACTER, "Character settings").on_press(|st: &mut AppState| st.show_panel(Panel::Character));

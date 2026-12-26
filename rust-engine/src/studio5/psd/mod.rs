@@ -115,6 +115,13 @@ impl AreaState for State {
 
     fn save_chunks(&self) -> Vec<Chunk> {
         let Some(s) = &self.source else { return Vec::new() };
+        // The automatic copy runs every minute and copies these bytes again; a large
+        // original file stays out of it. The project keeps the complete document, so
+        // only the byte-preserving export loses its starting point.
+        #[cfg(target_os = "android")]
+        if s.bytes.len() > RETAIN_LIMIT {
+            return Vec::new();
+        }
         let mut out = vec![Chunk::new("source.psd", s.bytes.to_vec())];
         // The lists are JSON objects with the layer ids as keys.
         for (name, data) in [("adjustments.json", serde_json::to_vec(&*self.adjustments)), ("text.json", serde_json::to_vec(&*self.text))] {
@@ -141,15 +148,64 @@ impl AreaState for State {
     }
 }
 
+/// The largest original file kept in memory for a byte-preserving export. Past it,
+/// retaining the bytes (a 75 MB file stays resident next to its decoded layers) costs
+/// more than the preservation is worth on a phone; the export writes fresh parts.
+#[cfg(target_os = "android")]
+const RETAIN_LIMIT: usize = 32 << 20;
+#[cfg(not(target_os = "android"))]
+const RETAIN_LIMIT: usize = usize::MAX;
+
 fn open_file(session: &mut StudioSession, name: &str, bytes: &[u8], merged_only: bool) -> Result<(), String> {
-    let data = Blob::from(bytes);
+    open_blob(session, name, Blob::from(bytes), merged_only)
+}
+
+/// Opens a file whose bytes are already shared, without copying them. The open path
+/// from disk hands its buffer over, so a large file exists once, not twice.
+pub fn open_shared(session: &mut StudioSession, name: &str, bytes: Arc<Vec<u8>>) -> Result<(), String> {
+    open_blob(session, name, Blob::shared(bytes), false)
+}
+
+/// [`open_shared`] with only the merged image: one flat layer, for a file whose
+/// layers pass the memory budget (the interface offers this after the estimate).
+pub fn open_merged_shared(session: &mut StudioSession, name: &str, bytes: Arc<Vec<u8>>) -> Result<(), String> {
+    open_blob(session, name, Blob::shared(bytes), true)
+}
+
+fn open_blob(session: &mut StudioSession, name: &str, data: Blob, merged_only: bool) -> Result<(), String> {
     let file = File::parse(&data)?;
     let mut out = import::import_with(&file, merged_only, Some(&*session))?;
+    let retain = !merged_only && !out.merged_fallback && data.len() <= RETAIN_LIMIT;
+    if !merged_only && !out.merged_fallback && data.len() > RETAIN_LIMIT {
+        out.warnings.push("The original file is large, so it is not kept in memory; a PSD export will write fresh parts.".into());
+    }
     out.apply(session, name);
-    if !merged_only {
+    if retain {
         session.v5.psd.source = Some(Arc::new(Source { name: name.to_string(), bytes: data, file }));
     }
     Ok(())
+}
+
+/// A downscaled preview of a PSD or PSB file from its merged image, without decoding
+/// any layer. For recent-file thumbnails and a first picture while a large file
+/// opens: the peak memory is a few megabytes at any canvas size.
+pub fn preview(bytes: &[u8], max_side: u32) -> Result<crate::rt_core::raster::Surface, String> {
+    preview_shared(Arc::new(bytes.to_vec()), max_side)
+}
+
+/// [`preview`] without copying the file bytes.
+pub fn preview_shared(bytes: Arc<Vec<u8>>, max_side: u32) -> Result<crate::rt_core::raster::Surface, String> {
+    let data = Blob::shared(bytes);
+    let file = File::parse(&data)?;
+    import::merged_preview(&file, max_side)
+}
+
+/// The retained-memory estimate of a PSD or PSB file, for a preflight decision
+/// (open the layers, open the merged image, or cancel) before decoding anything.
+pub fn estimate(bytes: &[u8]) -> Result<import::Estimate, String> {
+    let data = Blob::from(bytes);
+    let file = File::parse(&data)?;
+    Ok(import::estimate(&file, false))
 }
 
 fn options(p: &Params) -> Result<Options, String> {

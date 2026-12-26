@@ -217,13 +217,33 @@ fn begin(st: &mut AppState, e: &StageInput) {
     if cuts(st) {
         return begin_float(st);
     }
-    if (st.tools.move_.auto_select || command)
-        && let Some(i) = layers::at(&st.session().doc, e.pixel())
-        // A press on one of the chosen layers keeps the others.
-        && !selection(st).contains(&st.session().doc.layers[i].id)
-    {
-        let id = st.session().doc.layers[i].id;
-        choose(st, id, if command && mods.shift { Pick::Toggle } else { Pick::One });
+    if st.tools.move_.auto_select || command {
+        // A finger reaches 26 stage points: the exact pixel first, then the nearest layer
+        // within reach, with text and shapes found by their whole box.
+        let radius = 26.0 / e.xf.zoom.max(0.01);
+        let text_boxes: Vec<(u32, Rect)> = st.session().type_specs.iter().map(|(id, spec)| (*id, layers::text_bounds(spec))).collect();
+        let chosen = selection(st);
+        match layers::at_touch(&st.session().doc, e.doc, radius, &chosen, &text_boxes) {
+            // A press on one of the chosen layers keeps the others.
+            Some(i) if !chosen.contains(&st.session().doc.layers[i].id) => {
+                let id = st.session().doc.layers[i].id;
+                choose(st, id, if command && mods.shift { Pick::Toggle } else { Pick::One });
+            }
+            Some(_) => {}
+            None => {
+                // Nothing under the finger: do not silently drag a far-away chosen layer.
+                // A press inside the chosen frame still drags it, holes and all.
+                let inside = chosen
+                    .iter()
+                    .filter_map(|id| layers::bounds(&st.session().doc, *id))
+                    .reduce(union)
+                    .is_some_and(|r| r.inset(-radius).contains(e.doc));
+                if !inside {
+                    st.tools.gesture = None;
+                    return;
+                }
+            }
+        }
     }
     if st.active_layer().is_none() {
         return;
@@ -623,6 +643,22 @@ mod tests {
         assert_eq!([red(&s, 95, 71), red(&s, 95, 98)], [false, true]);
         assert!(s.cmd("edit.undo") && s.cmd("edit.undo"));
         assert_eq!([red(&s, 35, 50), red(&s, 60, 50)], [true, false]);
+    }
+
+    #[test]
+    fn a_finger_near_the_layer_drags_it_and_a_far_press_does_not() {
+        let mut s = red_layer();
+        s.session_mut().doc.layers[0].flags.visible = false;
+        s.tools.move_.auto_select = true;
+        let steps = s.session().past.len();
+        // Far from every layer: the chosen layer must not silently follow the finger.
+        drag(&mut s, [180.0, 140.0], [100.0, 100.0], Mods::default());
+        assert_eq!(s.session().past.len(), steps);
+        assert!(red(&s, 35, 50) && !red(&s, 100, 100));
+        // Just beside the red rectangle, within a finger radius: it drags.
+        drag(&mut s, [76.0, 50.0], [116.0, 50.0], Mods::default());
+        assert_eq!(s.session().past.len(), steps + 1);
+        assert!(!red(&s, 35, 50) && red(&s, 75, 50));
     }
 
     #[test]

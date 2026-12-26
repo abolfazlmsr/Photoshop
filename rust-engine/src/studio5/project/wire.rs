@@ -459,6 +459,9 @@ enum FontDef {
     InterMedium,
     InterSemiBold,
     JetBrainsMono,
+    VazirmatnRegular,
+    VazirmatnMedium,
+    VazirmatnSemiBold,
 }
 
 #[derive(Serialize, Deserialize)]

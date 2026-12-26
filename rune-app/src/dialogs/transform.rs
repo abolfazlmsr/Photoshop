@@ -113,6 +113,23 @@ pub struct FreeTransform {
     lines: Vec<[P; 2]>,
     cost: Duration,
     last: Option<Instant>,
+    /// A two-finger gesture on the layer, accumulated from its start so the angle snap and a
+    /// cancel are exact.
+    gesture: Option<TwoFinger>,
+}
+
+/// One two-finger layer gesture: a similarity transform (move, scale, turn) about the midpoint
+/// where the fingers started, in document positions.
+#[derive(Clone, Copy)]
+struct TwoFinger {
+    from: Shape4,
+    mid: P,
+    pan: P,
+    scale: f32,
+    /// Turn since the start, clockwise degrees.
+    angle: f32,
+    /// The angle of the content at the start, for the snap.
+    base_angle: f32,
 }
 
 /// Width and height as factors, rotation and horizontal skew in degrees. A negative width is a mirrored picture.
@@ -550,7 +567,20 @@ fn warp_mask(m: &Mask8, inv: &Inverse, outside: u8) -> Mask8 {
 impl FreeTransform {
     fn new(saved: Saved, src: Rect, targets: [Vec<f32>; 2]) -> Self {
         let now = Shape4 { quad: src.corners(), pivot: src.center(), patch: None };
-        Self { saved, src, now, mode: Mode::Scale, link: true, method: 0, grab: None, targets, lines: Vec::new(), cost: Duration::ZERO, last: None }
+        Self {
+            saved,
+            src,
+            now,
+            mode: Mode::Scale,
+            link: true,
+            method: 0,
+            grab: None,
+            targets,
+            lines: Vec::new(),
+            cost: Duration::ZERO,
+            last: None,
+            gesture: None,
+        }
     }
 
     fn unchanged(&self) -> bool {
@@ -690,24 +720,36 @@ impl FreeTransform {
     }
 
     fn grab_at(&self, e: &StageInput) -> Option<Grab> {
+        // A finger is much wider than a mouse pointer: on the phone a handle catches from
+        // 17 stage points away, not 9.
+        let catch = if crate::variant::ANDROID_VARIANT || cfg!(target_os = "android") { 17.0 } else { handles::CATCH };
+        let caught = |points: &[P]| {
+            points
+                .iter()
+                .enumerate()
+                .map(|(i, h)| (i, distance(*h, e.at)))
+                .filter(|(_, d)| *d <= catch)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
         let on_stage = self.now.quad.map(|p| e.xf.to_stage(p));
         let inside = contains(&self.now.quad, e.doc);
         if self.mode == Mode::Warp
             && let Some(patch) = &self.now.patch
         {
             let points: Vec<P> = patch.iter().map(|p| e.xf.to_stage(*p)).collect();
-            if let Some(i) = handles::caught(&points, e.at) {
+            if let Some(i) = caught(&points) {
                 return Some(Grab::Point(i));
             }
             let near = (0..=20 * 21 + 20).map(|i| [(i % 21) as f32 / 20.0, (i / 21) as f32 / 20.0]);
             let best = near.map(|uv| (distance(patch_point(patch, uv[0], uv[1]), e.doc), uv)).min_by(|a, b| a.0.total_cmp(&b.0))?;
-            let reach = (self.src.w.max(self.src.h) / 12.0).max(handles::CATCH / e.xf.zoom);
+            let reach = (self.src.w.max(self.src.h) / 12.0).max(catch / e.xf.zoom);
             return (best.0 <= reach).then_some(Grab::Surface(best.1));
         }
-        if distance(e.xf.to_stage(self.now.pivot), e.at) <= handles::CATCH * 0.8 {
+        if distance(e.xf.to_stage(self.now.pivot), e.at) <= catch * 0.8 {
             return Some(Grab::Pivot);
         }
-        if let Some(i) = handles::caught(&handles::frame_handles(&on_stage), e.at).filter(|_| self.mode != Mode::Rotate) {
+        if let Some(i) = caught(&handles::frame_handles(&on_stage)).filter(|_| self.mode != Mode::Rotate) {
             return Some(Grab::Handle(i));
         }
         Some(if inside && self.mode != Mode::Rotate { Grab::Move } else { Grab::Rotate })
@@ -968,6 +1010,71 @@ fn contains(q: &Quad, p: P) -> bool {
         }
     }
     inside
+}
+
+// ---- Two-finger layer gesture ----
+
+/// The bounds of the open Free Transform, when one is open.
+pub fn gesture_bounds(st: &AppState) -> Option<Rect> {
+    Rect::around(&st.dialog_ref::<FreeTransform>()?.now.quad)
+}
+
+/// Starts a two-finger gesture on the open Free Transform at a document position.
+/// The result is false when no Free Transform is open.
+pub fn gesture_begin(st: &mut AppState, mid: P) -> bool {
+    let mut begun = false;
+    st.with_dialog::<FreeTransform>(|d, _| {
+        d.gesture = Some(TwoFinger { from: d.now, mid, pan: [0.0, 0.0], scale: 1.0, angle: 0.0, base_angle: d.parts().angle });
+        begun = true;
+    });
+    begun
+}
+
+/// One step of the gesture: the fingers moved by `pan` document pixels, spread by `scale`,
+/// and turned `rotate` degrees counterclockwise. The content follows as one similarity
+/// transform about the starting midpoint; its angle sticks to a multiple of 45 degrees
+/// within 4 degrees.
+pub fn gesture_delta(st: &mut AppState, pan: P, scale: f32, rotate: f32) {
+    st.with_dialog::<FreeTransform>(|d, st| {
+        let Some(mut g) = d.gesture else { return };
+        g.pan = add(g.pan, pan);
+        if scale.is_finite() && scale > 0.0 {
+            g.scale = (g.scale * scale.clamp(0.5, 2.0)).clamp(0.05, 20.0);
+        }
+        if rotate.is_finite() {
+            g.angle -= rotate;
+        }
+        d.gesture = Some(g);
+        let total = g.base_angle + g.angle;
+        let exact = (total / 45.0).round() * 45.0;
+        let turned = if (total - exact).abs() <= 4.0 { exact - g.base_angle } else { g.angle };
+        let (sin, cos) = turned.to_radians().sin_cos();
+        let m = [cos * g.scale, -sin * g.scale, sin * g.scale, cos * g.scale];
+        let map = |p: P| add(around(p, g.mid, m), g.pan);
+        d.now = Shape4 { quad: g.from.quad.map(map), pivot: map(g.from.pivot), patch: g.from.patch.map(|p| p.map(map)) };
+        d.preview(st, false);
+    });
+}
+
+/// Ends the gesture. A cancelled gesture restores the shape from its start. An implicit
+/// transform (opened by the gesture itself) confirms as one undo step, or cancels when the
+/// gesture was cancelled; an explicitly opened one stays open with the result in it.
+pub fn gesture_end(st: &mut AppState, cancelled: bool, implicit: bool) {
+    st.with_dialog::<FreeTransform>(|d, st| {
+        if let Some(g) = d.gesture.take()
+            && cancelled
+        {
+            d.now = g.from;
+            d.preview(st, true);
+        }
+    });
+    if implicit {
+        if cancelled {
+            st.cancel_dialog();
+        } else {
+            st.confirm_dialog();
+        }
+    }
 }
 
 /// Changes the open dialog from a control and shows the result.
@@ -1459,6 +1566,34 @@ mod tests {
         assert!((p.angle - 15.0).abs() < 0.01, "{p:?}");
         let (q, _) = with_keys(true, false, false, [40.0, 45.0], [90.0, 52.0]);
         assert!((q[0][1] - 40.0).abs() < 0.01 && q[0][0] > 70.0, "{q:?}");
+    }
+
+    #[test]
+    fn a_two_finger_gesture_is_one_similarity_transform() {
+        // Move, scale and turn together about the midpoint, with the angle snapped to 45.
+        let mut s = state();
+        let steps = s.session().past.len();
+        open(&mut s);
+        assert!(gesture_bounds(&s).is_some());
+        assert!(gesture_begin(&mut s, [50.0, 50.0]));
+        gesture_delta(&mut s, [10.0, 5.0], 1.5, -43.0);
+        let p = s.dialog_ref::<FreeTransform>().unwrap().parts();
+        assert!((p.angle - 45.0).abs() < 0.01 && (p.w - 1.5).abs() < 0.01 && (p.h - 1.5).abs() < 0.01, "{p:?}");
+        // An explicitly opened transform stays open; confirming makes one undo step.
+        gesture_end(&mut s, false, false);
+        assert!(s.dialog.is_some() && s.session().past.len() == steps);
+        assert!(s.confirm_dialog());
+        assert_eq!(s.session().past.len(), steps + 1);
+        let b = bounds(&s);
+        assert!((b.center()[0] - 60.0).abs() <= 3.0 && (b.center()[1] - 55.0).abs() <= 3.0, "moved with the fingers: {b:?}");
+        // An implicit transform confirms itself, and a cancelled one restores.
+        let mut s = state();
+        let (before, steps) = (pixels(&s), s.session().past.len());
+        open(&mut s);
+        assert!(gesture_begin(&mut s, [50.0, 50.0]));
+        gesture_delta(&mut s, [20.0, 0.0], 2.0, 0.0);
+        gesture_end(&mut s, true, true);
+        assert!(s.dialog.is_none() && pixels(&s) == before && s.session().past.len() == steps);
     }
 
     #[test]

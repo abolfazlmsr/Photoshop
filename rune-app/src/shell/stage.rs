@@ -1,18 +1,19 @@
 //! The stage: the picture with the lines and handles above it, and the rulers.
 
 use rune::{
-    Cursor, Drag, El, ElementShader, ImageFilter, LineCap, MagnifyEvent, Pixels, PixelsWrap, PointerEvent, Shape, WheelEvent, canvas, el, row, text,
+    Cursor, Drag, El, ElementShader, ImageFilter, LineCap, MagnifyEvent, Pixels, PixelsWrap, PointerEvent, RotateEvent, Shape, WheelEvent, canvas, el,
+    row, text,
 };
 
 use super::{Areas, taskbar};
 use crate::app::AppState;
 use crate::geometry::{Rect, ViewXform};
 use crate::render::{GRID_CELL, Tiles, stage_filter};
-use crate::tools::{self, Tool, handles, paint};
+use crate::tools::{self, Tool, handles, navigate, paint};
 use crate::transfer;
 use crate::ui::kit::alpha;
 use crate::ui::tokens::*;
-use crate::ui::{Ui, measure, motion};
+use crate::ui::{Ui, icons, measure, motion};
 
 /// The visible part of a picture. The renderer moves, scales and turns the textures, so a new view needs no new pixels.
 /// The clip is on an inner element, so the caller can give the result a shadow.
@@ -67,7 +68,12 @@ pub fn view(ui: &Ui, a: &Areas) -> El {
     let (s, t) = (ui.s, ui.t);
     let r = a.stage;
     let size = [r.w, r.h];
-    let xf = s.xform();
+    // A relayout (UI pinch, keyboard, dock) must not throw a free view to the new stage
+    // center: draw it shifted by the recorded stage movement until a handler compensates
+    // the view itself.
+    let shift = navigate::note_stage_rect(s, r);
+    let mut xf = s.xform();
+    xf.t = [xf.t[0] - shift[0], xf.t[1] - shift[1]];
     let cursor = if s.dialog.is_some() && !matches!(s.tools.tool, Tool::Hand | Tool::Zoom) { Cursor::Crosshair } else { tools::cursor(s) };
     let mut stage = el()
         .key("stage")
@@ -76,10 +82,17 @@ pub fn view(ui: &Ui, a: &Areas) -> El {
         .fill(t.stage)
         .cursor(cursor)
         .hit()
-        .on_drag(tools::on_stage_drag)
+        .on_drag(|st: &mut AppState, d: &mut Drag, tx| {
+            navigate::apply_stage_resize(st);
+            tools::on_stage_drag(st, d, tx);
+        })
         .on_wheel(on_wheel)
         .on_magnify(|st: &mut AppState, ev: MagnifyEvent, _| {
-            tools::navigate::pinch(st, 1.0 + ev.delta, [ev.x, ev.y]);
+            navigate::magnify_event(st, ev);
+            true
+        })
+        .on_rotate(|st: &mut AppState, ev: RotateEvent, _| {
+            navigate::rotate_event(st, ev);
             true
         })
         .on_pointer_move_local(|st: &mut AppState, e: PointerEvent, _| st.hover = Some([e.x, e.y]))
@@ -122,6 +135,10 @@ pub fn view(ui: &Ui, a: &Areas) -> El {
     if let Some(bar) = taskbar::view(ui, a) {
         stage = stage.child(bar);
     }
+    // A lost canvas is one tap from home. The button is only there while the view is off home.
+    if !s.view.clean && s.dialog.is_none() && navigate::off_home(s) {
+        stage = stage.child(fit_home(ui));
+    }
     // Holds the phone keyboard open while typing on the picture.
     if let Some(caret) = crate::tools::type_::ime_caret(ui, &xf) {
         stage = stage.child(caret);
@@ -162,11 +179,32 @@ fn drop_hint(ui: &Ui, w: f32, h: f32) -> El {
 }
 
 fn on_wheel(st: &mut AppState, ev: WheelEvent, tx: &mut rune::Tx) -> bool {
-    if [ev.dx, ev.dy] == [0.0; 2] {
+    if [ev.dx, ev.dy] == [0.0; 2] && ev.phase != rune::GesturePhase::Ended {
         return false;
     }
-    tools::navigate::wheel(st, [ev.dx, ev.dy], ev.precise, tx.mods());
+    navigate::wheel_event(st, ev, tx.mods());
     true
+}
+
+/// The Fit button over the top left of the stage, shown while the view is off home.
+fn fit_home(ui: &Ui) -> El {
+    let t = ui.t;
+    row()
+        .key("fit-home")
+        .role("button")
+        .absolute(12.0, 12.0)
+        .size(92.0, 42.0)
+        .radius(21.0)
+        .gap(6.0)
+        .center()
+        .fill(t.raised)
+        .border(1.0, t.line_strong)
+        .shadow(12.0, 32.0, t.shadow)
+        .help("Fit the picture to the screen".to_string())
+        .hit()
+        .on_press(|st: &mut AppState| navigate::go_home(st))
+        .child(ui.icon(&icons::FULLSCREEN, 18.0, t.text2))
+        .child(text("Fit".to_string()).font(TY_MED).color(t.text))
 }
 
 /// Moves the dashes of the selection. Stripes across the window go over the line, one step of eight points each second.

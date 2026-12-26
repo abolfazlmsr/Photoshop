@@ -6,6 +6,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -15,11 +16,11 @@ use rattlecraft_engine::color::Rgba8;
 use rattlecraft_engine::doc::Layer;
 use rattlecraft_engine::raster::Surface;
 use rattlecraft_engine::session::StudioSession;
-use rune::{FileDialogOptions, Tx};
+use rune::{El, FileDialogOptions, Tx, col, el, row, text};
 use serde_json::{Value, json};
 
 use crate::commands;
-use crate::dialogs::Dialog;
+use crate::dialogs::{Dialog, Place};
 use crate::geometry::{DocView, Fit, ViewXform};
 use crate::panels::{Lower, Panel, PanelStates};
 use crate::platform;
@@ -27,6 +28,8 @@ use crate::render::Render;
 use crate::shell::{self, MenuState};
 use crate::tools::ToolState;
 use crate::ui::kit::{ControlState, Edit};
+use crate::ui::tokens::*;
+use crate::ui::{Button, Ui, icons};
 use crate::ui::tokens::Palette;
 
 /// A document and how the stage shows it.
@@ -174,6 +177,9 @@ pub struct AppState {
     /// Pointer position on the stage.
     pub hover: Option<[f32; 2]>,
     pub toasts: Vec<Toast>,
+    /// Files that open in the background now, so a second press does not decode
+    /// the same large file twice.
+    opening: Vec<PathBuf>,
     /// Work that runs beside the window.
     pub jobs: crate::jobs::Jobs,
     pub recent: Vec<PathBuf>,
@@ -245,6 +251,7 @@ impl AppState {
             quick_mask: false,
             hover: None,
             toasts: Vec::new(),
+            opening: Vec::new(),
             jobs: Default::default(),
             recent: Vec::new(),
             settings: Default::default(),
@@ -304,7 +311,9 @@ impl AppState {
         if idx < self.session().doc.layers.len() && self.session().doc.active_layer != idx {
             self.commit_typing();
             self.session_mut().doc.active_layer = idx;
-            self.touch();
+            // Selecting a layer changes no pixel: the composite, the layer
+            // thumbnails and the navigator stay valid.
+            self.touch_ui();
         }
     }
 
@@ -385,38 +394,133 @@ impl AppState {
     }
 
     /// Opens a file in a new tab. If the file is open already, the function shows its tab.
+    ///
+    /// The decode runs beside the window (see [`crate::jobs`]): the status bar
+    /// and the start screen show the progress with a Cancel button, and a PSD
+    /// whose layers pass the memory budget first asks whether only the merged
+    /// image should open. Without a window, and in the browser, the file opens
+    /// at once, as before. The result is true when the file is open or opening.
     pub fn open_file(&mut self, path: impl AsRef<Path>) -> bool {
-        let path = path.as_ref();
-        if let Some(i) = self.docs.iter().position(|d| !self.home && d.session.path.as_deref() == Some(path)) {
+        let path = path.as_ref().to_path_buf();
+        if let Some(i) = self.docs.iter().position(|d| !self.home && d.session.path.as_deref() == Some(path.as_path())) {
             self.activate(i);
             return true;
         }
-        // A new session starts with the application state of the current one: colors, presets and limits.
-        let mut session = StudioSession::new_blank("Untitled", 1, 1, Rgba8::transparent());
-        session.foreground = self.session().foreground;
-        session.background = self.session().background;
+        if self.opening.contains(&path) {
+            self.info(format!("{} is already opening.", file_name(&path)));
+            return true;
+        }
         // A huge picture must fail with a message, never take the app down:
         // refuse work that cannot fit in phone memory before decoding it,
         // and turn any decoder panic into the same kind of message.
-        if let Some(why) = too_large_to_open(path) {
-            self.error(format!("Cannot open {}. {why}", path.file_name().unwrap_or_default().to_string_lossy()));
+        if let Some(why) = too_large_to_open(&path) {
+            self.error(format!("Cannot open {}. {why}", file_name(&path)));
             return false;
         }
-        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.open_path(path)));
-        let opened = match opened {
-            Ok(result) => result,
-            Err(_) => Err("the file could not be read safely (it may be damaged or too large for this phone)".to_string()),
-        };
-        match opened {
-            Ok(()) => {
-                self.remember(path);
-                self.add_doc(session);
-                true
-            }
-            Err(e) => {
-                self.error(format!("Cannot open {}. {e}", path.file_name().unwrap_or_default().to_string_lossy()));
-                false
-            }
+        let colors = (self.session().foreground, self.session().background);
+        if self.headless || platform::IN_BROWSER {
+            let mut session = blank_with(colors);
+            let opened = catch_open(|| session.open_path(&path));
+            return match opened {
+                Ok(()) => {
+                    self.finish_open(&path, session, false);
+                    true
+                }
+                Err(e) => {
+                    self.error(format!("Cannot open {}. {e}", file_name(&path)));
+                    false
+                }
+            };
+        }
+        self.opening.push(path.clone());
+        self.start_open(path, colors, None, false);
+        true
+    }
+
+    /// Starts the background open of one file. `bytes` is the file already read
+    /// for the estimate, so a large PSD is read from the disk one time.
+    fn start_open(&mut self, path: PathBuf, colors: (Rgba8, Rgba8), bytes: Option<Arc<Vec<u8>>>, merged_only: bool) {
+        let label = format!("Opening {}…", file_name(&path));
+        let job_path = path.clone();
+        crate::jobs::start_with(
+            self,
+            label,
+            move |progress| {
+                if !progress.step(0, 3) {
+                    return Ok(OpenOutcome::Cancelled);
+                }
+                let bytes = match bytes {
+                    Some(bytes) => bytes,
+                    None => Arc::new(platform::read(&job_path)?),
+                };
+                // Preflight before any pixel is decoded: when the layers pass
+                // the budget but the merged image fits, the person chooses.
+                // When even the merged image passes it, the engine refuses
+                // with the numbers, also before decoding.
+                if !merged_only
+                    && bytes.starts_with(b"8BPS")
+                    && let Ok(est) = rattlecraft_engine::studio5::psd::estimate(&bytes)
+                    && est.retained() > rattlecraft_engine::studio5::psd::import::BUDGET
+                    && est.merged <= rattlecraft_engine::studio5::psd::import::BUDGET
+                {
+                    return Ok(OpenOutcome::NeedsChoice { bytes, retained: est.retained(), merged: est.merged, records: est.records });
+                }
+                if !progress.step(1, 3) {
+                    return Ok(OpenOutcome::Cancelled);
+                }
+                let mut session = blank_with(colors);
+                let name = file_name(&job_path);
+                let opened = catch_open(|| {
+                    if merged_only {
+                        session.open_psd_merged_shared(&name, bytes, Some(job_path.clone()))
+                    } else {
+                        session.open_shared(&name, bytes, Some(job_path.clone()))
+                    }
+                });
+                opened?;
+                // Cancel during the decode discards the result; the decode
+                // itself has no point where it can stop in the middle.
+                if !progress.step(3, 3) {
+                    return Ok(OpenOutcome::Cancelled);
+                }
+                Ok(OpenOutcome::Opened(Box::new(session)))
+            },
+            move |st, result| match result {
+                Ok(OpenOutcome::Opened(session)) => {
+                    st.opening.retain(|p| p != &path);
+                    st.finish_open(&path, *session, merged_only);
+                }
+                Ok(OpenOutcome::NeedsChoice { bytes, retained, merged, records }) => {
+                    // The file stays in `opening` until the choice is made and
+                    // that open ends, so it cannot start a second time.
+                    st.open_dialog(LargePsd { path, bytes: Some(bytes), colors, retained, merged, records, started: false });
+                }
+                Ok(OpenOutcome::Cancelled) => {
+                    st.opening.retain(|p| p != &path);
+                    st.info(format!("Opening {}: cancelled.", file_name(&path)));
+                }
+                Err(e) => {
+                    st.opening.retain(|p| p != &path);
+                    st.error(format!("Cannot open {}. {e}", file_name(&path)));
+                }
+            },
+        );
+    }
+
+    /// Shows an opened document and tells the person what the open left out:
+    /// degraded features and a merged-only fallback arrive as warnings from
+    /// the engine and must not stay invisible.
+    fn finish_open(&mut self, path: &Path, session: StudioSession, merged_only: bool) {
+        let warnings = session.v5.project.open_warnings.clone();
+        self.remember(path);
+        self.add_doc(session);
+        if merged_only {
+            self.info("Only the merged image was opened. The layers are not loaded.");
+        }
+        if !warnings.is_empty() {
+            let shown: Vec<&str> = warnings.iter().take(3).map(String::as_str).collect();
+            let more = if warnings.len() > 3 { format!(" (+{} more warnings)", warnings.len() - 3) } else { String::new() };
+            self.error(format!("Opened with warnings: {}{more}", shown.join(" ")));
         }
     }
 
@@ -615,6 +719,19 @@ impl AppState {
         self.revision += 1;
     }
 
+    /// A change of the interface only (another active layer, a window opens):
+    /// the revision grows, so revision-keyed logic still sees a change, but
+    /// the pictures of the unchanged document are carried over instead of
+    /// being composited and thumbnailed again on a phone.
+    pub fn touch_ui(&mut self) {
+        let from = self.revision;
+        // A mask view or an override picture depends on the active layer or
+        // the preview, so the flat picture is only carried over without them.
+        let flat_valid = self.override_view.is_none() && self.view.mask.is_none();
+        self.render.borrow_mut().keep_for_ui(from, from + 1, flat_valid);
+        self.revision = from + 1;
+    }
+
     /// True while a person drags on the stage or changes a slider.
     pub fn gesture_active(&self) -> bool {
         self.open_edit.is_some() || self.tools.gesture.is_some()
@@ -743,7 +860,9 @@ impl AppState {
         while self.cancel_dialog() {}
         self.commit_typing();
         self.dialog = Some(Box::new(d));
-        self.touch();
+        // Opening a window changes no pixel by itself; a preview inside it
+        // touches normally when it changes the document.
+        self.touch_ui();
     }
 
     /// Calls `f` with the open dialog if it has the type `D`. The dialog is not in the state during the call.
@@ -939,6 +1058,151 @@ mod tests {
         s.add_doc(StudioSession::new_blank("Third", 20, 10, Rgba8::white()));
         assert!(!s.home);
         assert_eq!(s.docs.len(), 1);
+    }
+
+    #[test]
+    fn a_file_opens_in_the_background_and_warnings_are_shown() {
+        let dir = crate::dialogs::path::sample_folder("background-open");
+        let mut s = AppState::new(true);
+        s.headless = false;
+        s.home = true;
+        let file = dir.join("Meadow.png");
+        assert!(s.open_file(&file));
+        assert!(s.open_file(&file), "the second press waits for the first open");
+        // A test never writes the settings of the user.
+        s.headless = true;
+        let start = std::time::Instant::now();
+        while s.home {
+            assert!(start.elapsed() < Duration::from_secs(20), "the open does not end");
+            crate::jobs::poll(&mut s, &mut Tx::default());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(s.doc_size(), [48, 32]);
+        assert!(s.opening.is_empty());
+        // Warnings of an open reach the person as a message.
+        let mut warned = StudioSession::new_blank("Warned", 4, 4, Rgba8::white());
+        warned.v5.project.open_warnings = Arc::new(vec!["Only the merged image was opened.".to_string()]);
+        s.finish_open(&dir.join("Warned.psd"), warned, false);
+        assert!(s.toasts.iter().any(|t| t.text.contains("Opened with warnings")), "{:?}", s.toasts);
+    }
+
+    #[test]
+    fn selecting_a_layer_keeps_the_composite() {
+        let mut s = AppState::new(true);
+        let flat = s.flat().data.as_ptr();
+        let revision = s.revision;
+        let other = (s.session().doc.active_layer + 1) % s.session().doc.layers.len();
+        s.select_layer(other);
+        assert_eq!(s.revision, revision + 1);
+        assert_eq!(s.flat().data.as_ptr(), flat, "no new composite for a selection");
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// A new session starts with the application state of the current one: colors, presets and limits.
+fn blank_with(colors: (Rgba8, Rgba8)) -> StudioSession {
+    let mut session = StudioSession::new_blank("Untitled", 1, 1, Rgba8::transparent());
+    (session.foreground, session.background) = colors;
+    session
+}
+
+/// A decoder panic becomes a message, never a crash of the application.
+fn catch_open(open: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)) {
+        Ok(result) => result,
+        Err(_) => Err("the file could not be read safely (it may be damaged or too large for this phone)".to_string()),
+    }
+}
+
+/// What the background open of one file gives back to the window.
+enum OpenOutcome {
+    Opened(Box<StudioSession>),
+    /// The layers pass the memory budget; the merged image fits. The bytes
+    /// stay in memory for the choice, so the file is not read a second time.
+    NeedsChoice { bytes: Arc<Vec<u8>>, retained: u64, merged: u64, records: usize },
+    Cancelled,
+}
+
+/// The question for a PSD whose layers pass the memory budget of the device.
+struct LargePsd {
+    path: PathBuf,
+    bytes: Option<Arc<Vec<u8>>>,
+    colors: (Rgba8, Rgba8),
+    retained: u64,
+    merged: u64,
+    records: usize,
+    /// The chosen open runs; closing this window must not forget the file.
+    started: bool,
+}
+
+impl LargePsd {
+    fn start(&mut self, st: &mut AppState, merged_only: bool) {
+        self.started = true;
+        if let Some(bytes) = self.bytes.take() {
+            st.start_open(self.path.clone(), self.colors, Some(bytes), merged_only);
+        }
+    }
+}
+
+impl Dialog for LargePsd {
+    fn title(&self, _st: &AppState) -> String {
+        "Large Photoshop file".into()
+    }
+
+    fn place(&self, _st: &AppState) -> Place {
+        Place::Modal { w: 460.0, h: 104.0 }
+    }
+
+    fn view(&self, ui: &Ui) -> El {
+        let t = ui.t;
+        let budget = rattlecraft_engine::studio5::psd::import::BUDGET >> 20;
+        let detail = format!(
+            "{} has {} layers and needs about {} MB of memory. The limit on this device is {budget} MB.",
+            file_name(&self.path),
+            self.records,
+            self.retained >> 20
+        );
+        let merged = format!("The merged image needs about {} MB and opens as one flat layer.", self.merged >> 20);
+        el().size(460.0, 104.0).child(
+            row()
+                .absolute(0.0, 4.0)
+                .w(460.0)
+                .gap(12.0)
+                .child(ui.icon(&icons::WARNING, 20.0, t.text2))
+                .child(
+                    col()
+                        .gap(6.0)
+                        .child(text(detail).font(TY).color(t.text))
+                        .child(text(merged).font(TY).color(t.text))
+                        .child(ui.hint("Opening the layers anyway lets the app reduce or merge them to fit.")),
+                ),
+        )
+    }
+
+    fn footer(&self, ui: &Ui) -> Option<El> {
+        Some(ui.btn("large-psd-layers", "Open layers anyway", Button::Quiet).on_press(|st: &mut AppState| {
+            st.with_dialog::<LargePsd>(|d, st| d.start(st, false));
+            st.cancel_dialog();
+        }))
+    }
+
+    fn confirm_label(&self) -> &str {
+        "Open merged image"
+    }
+
+    fn confirm(&mut self, st: &mut AppState) -> bool {
+        self.start(st, true);
+        true
+    }
+
+    fn cancel(&mut self, st: &mut AppState) {
+        if !self.started {
+            let path = self.path.clone();
+            st.opening.retain(|p| p != &path);
+        }
     }
 }
 

@@ -112,13 +112,23 @@ pub struct Settings {
     pub sizes: Vec<UsedSize>,
 }
 
+/// The limits of a phone: a recovery file every minute writes the whole
+/// document again and again, and a gigabyte of undo steps does not fit next
+/// to a large document. The engine clamps the undo memory on Android too;
+/// the settings say the same, so the window shows the real limit.
+fn phone_limits(autosave: u32, undo_memory: u32) -> (u32, u32) {
+    // Zero is off and stays off; every other value is at least five minutes.
+    (if (1..5).contains(&autosave) { 5 } else { autosave }, undo_memory.min(256))
+}
+
 impl Default for Settings {
     fn default() -> Self {
+        let (autosave, undo_memory) = if cfg!(target_os = "android") { phone_limits(1, 1024) } else { (1, 1024) };
         Self {
             folder: None,
-            autosave: 1,
+            autosave,
             undo_steps: 50,
-            undo_memory: 1024,
+            undo_memory,
             unit: Unit::Px,
             wheel_moves: false,
             reduce_motion: false,
@@ -155,6 +165,11 @@ impl Settings {
         self.autosave = number("autosave", 60).unwrap_or(self.autosave);
         self.undo_steps = number("undoSteps", 1000).filter(|n| *n > 0).unwrap_or(self.undo_steps);
         self.undo_memory = number("undoMemory", 65536).filter(|n| *n >= 64).unwrap_or(self.undo_memory);
+        // Settings from an older version carry the desktop values; on a phone
+        // they are brought to the phone limits one time, here.
+        if cfg!(target_os = "android") {
+            (self.autosave, self.undo_memory) = phone_limits(self.autosave, self.undo_memory);
+        }
         self.unit = v["unit"].as_str().and_then(Unit::from_short).unwrap_or(self.unit);
         self.wheel_moves = v["wheelMoves"].as_bool().unwrap_or(self.wheel_moves);
         self.reduce_motion = v["reduceMotion"].as_bool().unwrap_or(self.reduce_motion);
@@ -399,7 +414,7 @@ impl Preferences {
         let memory = ui.num_field(
             "pref-memory",
             "",
-            Num::new(s.undo_memory as f32, 64.0, 65536.0, "MB").step(64.0, 0),
+            Num::new(s.undo_memory as f32, 64.0, if cfg!(target_os = "android") { 256.0 } else { 65536.0 }, "MB").step(64.0, 0),
             88.0,
             move |st: &mut AppState, v, phase| {
                 st.settings.undo_memory = v.round() as u32;
@@ -554,6 +569,13 @@ pub fn scenes() -> Vec<crate::scenes::Scene> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_limits_keep_off_and_cap_the_rest() {
+        assert_eq!(phone_limits(1, 1024), (5, 256));
+        assert_eq!(phone_limits(0, 1024), (0, 256), "off stays off");
+        assert_eq!(phone_limits(10, 128), (10, 128));
+    }
 
     #[test]
     fn settings_survive_a_round_trip_and_wrong_values_are_ignored() {

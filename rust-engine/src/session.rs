@@ -109,6 +109,16 @@ pub struct StudioSession {
 
 impl StudioSession {
     pub fn new_blank(title: impl Into<String>, w: u32, h: u32, bg: Rgba8) -> Self {
+        // On a phone, an uncapped thread pool multiplies every transient tile and
+        // plane buffer by the core count and fights the interface thread. Four
+        // workers keep the parallel gains that matter.
+        #[cfg(target_os = "android")]
+        {
+            static POOL: std::sync::Once = std::sync::Once::new();
+            POOL.call_once(|| {
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(4).build_global_pool();
+            });
+        }
         let doc = Document::new(w, h, bg);
         let timeline = crate::studio_pro4::TimelineState::from_doc(&doc);
         Self {
@@ -188,6 +198,12 @@ impl StudioSession {
     /// settings do not change this result.
     pub fn composite_output(&self) -> Surface {
         crate::studio5::compositor::composite_output(self)
+    }
+
+    /// The document downscaled to at most `max_side` pixels, without retaining a
+    /// full-resolution flat image.
+    pub fn composite_preview(&self, max_side: u32) -> Surface {
+        crate::studio5::compositor::composite_preview(self, max_side)
     }
 
     /// Parallelized checkerboard compositing for ultra-fast GPU viewport frame updates.

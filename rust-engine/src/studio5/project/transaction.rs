@@ -360,11 +360,19 @@ impl StudioSession {
     /// Reports that the document is equal to its file.
     pub(super) fn mark_clean(&mut self) {
         self.dirty = false;
-        if self.history.pending.is_some() {
+        // After a document replacement (an open) there is no base state, and the
+        // saved state is never compared against anything: capturing it tile-copies
+        // every layer pixel into the history head, a second copy of the whole
+        // document retained from the moment the file opens. That copy was the
+        // largest uncounted allocation of a large PSD open. The first real step
+        // captures its base then.
+        if self.history.pending.as_ref().is_some_and(|p| p.base.is_some()) {
             let state = self.capture_state();
             if let Some(p) = &mut self.history.pending {
                 (p.clean, p.saved) = (true, Some(state));
             }
+        } else if let Some(p) = &mut self.history.pending {
+            (p.clean, p.saved) = (true, None);
         }
     }
 

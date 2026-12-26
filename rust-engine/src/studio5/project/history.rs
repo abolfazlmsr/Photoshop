@@ -203,6 +203,10 @@ impl StudioSession {
     /// removes the oldest steps when one limit is exceeded, but it always keeps one step.
     pub fn set_history_limits(&mut self, max_steps: usize, memory_budget: usize) {
         self.history.max_steps = max_steps.clamp(1, MAX_STEPS);
+        // The interface default (1024 MB) must not override the phone budget: a
+        // history that large next to a decoded document is an OOM kill.
+        #[cfg(target_os = "android")]
+        let memory_budget = memory_budget.min(DEFAULT_MEMORY_BUDGET);
         self.history.memory_budget = memory_budget;
         self.enforce_history_limits();
     }
@@ -215,15 +219,25 @@ impl StudioSession {
             return;
         }
         let steps = self.past.len() + self.future.len();
-        while self.past.len() > self.history.max_steps || (self.past.len() > 1 && self.history.meter.bytes() > self.history.memory_budget) {
+        // The memory limit also removes the last step: one undo state of a huge
+        // document is a second copy of it, and keeping it past the budget is how
+        // the application gets killed. Losing that one undo is the graceful side.
+        while self.past.len() > self.history.max_steps
+            || (!self.past.is_empty() && self.history.meter.bytes() > self.history.memory_budget)
+        {
             let oldest = self.past.remove(0);
             // State 1 becomes the first state, and its label is the label of this step.
             self.set_base_label(oldest.label);
         }
         while self.future.len() > self.history.max_steps
-            || (self.past.len() + self.future.len() > 1 && self.history.meter.bytes() > self.history.memory_budget && !self.future.is_empty())
+            || (self.history.meter.bytes() > self.history.memory_budget && !self.future.is_empty())
         {
             self.future.remove(0);
+        }
+        // The head copy only speeds up the next capture by sharing equal tiles.
+        // Past the budget, with no step left to remove, it goes too.
+        if self.history.meter.bytes() > self.history.memory_budget {
+            self.history.head = None;
         }
         if self.past.len() + self.future.len() != steps {
             self.rebuild_history_labels();

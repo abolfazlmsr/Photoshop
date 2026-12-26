@@ -353,6 +353,9 @@ fn bundled_name(font: TypeFont) -> (&'static str, &'static str) {
         TypeFont::InterMedium => ("Inter", "Medium"),
         TypeFont::InterSemiBold => ("Inter", "SemiBold"),
         TypeFont::JetBrainsMono => ("JetBrains Mono", "Regular"),
+        TypeFont::VazirmatnRegular => ("Vazirmatn", "Regular"),
+        TypeFont::VazirmatnMedium => ("Vazirmatn", "Medium"),
+        TypeFont::VazirmatnSemiBold => ("Vazirmatn", "SemiBold"),
     }
 }
 
@@ -398,6 +401,9 @@ fn simple_spec(model: &TextModel, library: &Library) -> TypeLayerSpec {
     let s = model.style_at(0);
     let font = match (s.family.as_str(), s.style.as_str()) {
         ("JetBrains Mono", _) => TypeFont::JetBrainsMono,
+        ("Vazirmatn", "Medium") => TypeFont::VazirmatnMedium,
+        ("Vazirmatn", "SemiBold" | "Bold") => TypeFont::VazirmatnSemiBold,
+        ("Vazirmatn", _) => TypeFont::VazirmatnRegular,
         (_, "Medium") => TypeFont::InterMedium,
         (_, "SemiBold" | "Bold") => TypeFont::InterSemiBold,
         _ => TypeFont::InterRegular,

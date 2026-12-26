@@ -45,7 +45,9 @@ fn samples(ui: &Ui) -> Vec<Pixels> {
         .iter()
         .map(|font| {
             let mut s = Surface::blank(SAMPLE[0], SAMPLE[1]);
-            let spec = TypeLayerSpec { text: "Handgloves".into(), font: *font, size_px: 32.0, color: Rgba8::new(v, v, v, 255), x: 2, y: 4, ..Default::default() };
+            // The Vazirmatn rows show Persian, which is what they are for.
+            let sample = if font.is_vazirmatn() { "سلام دنیا" } else { "Handgloves" };
+            let spec = TypeLayerSpec { text: sample.into(), font: *font, size_px: 32.0, color: Rgba8::new(v, v, v, 255), x: 2, y: 4, ..Default::default() };
             rasterize_type_layer(&mut s, &spec);
             Pixels::from_rgba(s.w, s.h, s.data)
         })

@@ -80,6 +80,80 @@ pub fn decode(method: Compression, data: &[u8], width: usize, rows: usize, depth
     }
 }
 
+/// Decodes only the rows `keep` selects from a plane with a compression code, in row order.
+/// The result has `row_bytes(width, depth)` bytes for each kept row. Rows that are not kept
+/// are never allocated: PackBits rows are skipped through the length table, raw rows are
+/// sliced, and ZIP rows are streamed and discarded. This is what makes a downscaled preview
+/// of the merged image, the extra channels of a layered file, and a layer clipped to the
+/// canvas cheap on a phone, where decoding every channel first can exhaust the memory.
+pub fn decode_rows_with_code(
+    data: &[u8],
+    width: usize,
+    rows: usize,
+    depth: u16,
+    wide: bool,
+    keep: impl Fn(usize) -> bool,
+) -> Result<Vec<u8>, String> {
+    let mut r = Reader::new(data);
+    let method = Compression::from_code(r.u16()?)?;
+    let data = r.rest();
+    let stride = row_bytes(width, depth);
+    if stride == 0 || rows == 0 {
+        return Ok(Vec::new());
+    }
+    let kept = (0..rows).filter(|y| keep(*y)).count();
+    let mut out = Vec::with_capacity(stride.checked_mul(kept).ok_or("the image is too large")?);
+    match method {
+        Compression::Raw => {
+            let size = stride.checked_mul(rows).ok_or("the image is too large")?;
+            let plane = data.get(..size).ok_or("the image data is not complete")?;
+            for y in 0..rows {
+                if keep(y) {
+                    out.extend_from_slice(&plane[y * stride..(y + 1) * stride]);
+                }
+            }
+            Ok(out)
+        }
+        Compression::Rle => {
+            let entry = if wide { 4 } else { 2 };
+            let table = rows.checked_mul(entry).filter(|&t| t <= data.len()).ok_or("the image data is not complete")?;
+            let (table, body) = data.split_at(table);
+            let mut at = 0usize;
+            for (y, e) in table.chunks_exact(entry).enumerate() {
+                let n = e.iter().fold(0usize, |v, &b| v << 8 | b as usize);
+                let row = body.get(at..at + n).ok_or("the image data is not complete")?;
+                at += n;
+                if keep(y) {
+                    let start = out.len();
+                    out.resize(start + stride, 0);
+                    if !unpack_row(row, &mut out[start..]) {
+                        return Err("the PackBits data is damaged".into());
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Compression::Zip | Compression::ZipPrediction => {
+            let size = stride.checked_mul(rows).ok_or("the image is too large")?;
+            if size / MAX_ZIP_RATIO > data.len() {
+                return Err("the image data is not complete".into());
+            }
+            let mut decoder = ZlibDecoder::new(data);
+            let mut row = vec![0u8; stride];
+            for y in 0..rows {
+                decoder.read_exact(&mut row).map_err(|_| "the image data is not complete".to_string())?;
+                if keep(y) {
+                    if method == Compression::ZipPrediction {
+                        undo_prediction(&mut row, depth);
+                    }
+                    out.extend_from_slice(&row);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Encodes one plane and returns the 2-byte compression code and the data. PackBits falls back
 /// to raw data when a row is too long for the 2-byte length of a PSD file.
 pub fn encode_with_code(method: Compression, plane: &[u8], width: usize, rows: usize, depth: u16, wide: bool) -> Vec<u8> {
@@ -411,5 +485,22 @@ mod tests {
         let noise: Vec<u8> = (0..80_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
         assert_eq!(encode_with_code(Compression::Rle, &noise, 80_000, 1, 8, false)[1], 0);
         assert_eq!(encode_with_code(Compression::Rle, &noise, 80_000, 1, 8, true)[1], 1);
+    }
+
+    #[test]
+    fn only_the_kept_rows_are_decoded() {
+        for depth in [8, 16, 32] {
+            let (w, rows) = (37usize, 23usize);
+            let stride = row_bytes(w, depth);
+            let plane = sample(stride * rows, depth as u32 + 5);
+            for method in [Compression::Raw, Compression::Rle, Compression::Zip, Compression::ZipPrediction] {
+                let data = encode_with_code(method, &plane, w, rows, depth, false);
+                for keep in [|y: usize| y % 3 == 0, |y: usize| (5..9).contains(&y), |_: usize| false] {
+                    let got = decode_rows_with_code(&data, w, rows, depth, false, keep).unwrap();
+                    let want: Vec<u8> = (0..rows).filter(|y| keep(*y)).flat_map(|y| plane[y * stride..(y + 1) * stride].to_vec()).collect();
+                    assert_eq!(got, want, "{method:?} depth {depth}");
+                }
+            }
+        }
     }
 }

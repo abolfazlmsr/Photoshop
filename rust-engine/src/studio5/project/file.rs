@@ -22,6 +22,13 @@ use crate::studio5::{self, SaveRequest};
 /// The file formats of `file.export.exportAs`.
 pub const FORMATS: &[&str] = &["png", "jpg", "webp", "bmp", "tga", "tiff", "qoi", "ico", "ppm", "pgm", "pdf", "psd", "rcraft"];
 
+/// True when the history-brush source composite is deferred until first use: a
+/// canvas past 8 megapixels on a phone, where the retained composite and the
+/// open-time render of every layer are a visible part of the crash and the lag.
+pub fn defer_art_history(w: u32, h: u32) -> bool {
+    cfg!(target_os = "android") && w as u64 * h as u64 > 8_000_000
+}
+
 /// True for formats that keep the layers.
 fn keeps_layers(ext: &str) -> bool {
     matches!(ext, "rcraft" | "rcrf" | "psd" | "psb")
@@ -102,7 +109,15 @@ impl StudioSession {
         next.io = std::mem::take(&mut self.io);
         next.v5 = std::mem::take(&mut self.v5);
         next.v5.on_document_replaced(&next.doc);
-        next.art_history_snap = next.composite_output();
+        // The history-brush source is a full composite, retained for the whole
+        // session and computed before the first frame. For a large document on a
+        // phone it is deferred: the 1x1 size marks it as not taken yet, and the
+        // first history-brush use takes it then (see `art_history_stroke_seg`).
+        next.art_history_snap = if defer_art_history(next.doc.w, next.doc.h) {
+            Surface::blank(1, 1)
+        } else {
+            next.composite_output()
+        };
         let mut history = std::mem::take(&mut self.history).for_new_document();
         if history.pending.is_some() {
             // The command can still fail. Then the session needs the old pixels again.
@@ -116,14 +131,41 @@ impl StudioSession {
     /// Opens a file from memory. `name` gives the title and the format hint. When the file is
     /// not valid, the open document stays.
     pub fn open_bytes(&mut self, name: &str, bytes: &[u8], path: Option<PathBuf>) -> Result<(), String> {
+        // A PSD keeps its bytes for the export; hand them over shared instead of
+        // copying the whole file a second time inside the PSD area.
+        if bytes.starts_with(b"8BPS") {
+            return self.open_shared(name, Arc::new(bytes.to_vec()), path);
+        }
+        self.open_inner(name, bytes, None, path, false)
+    }
+
+    /// Opens a file whose bytes are already shared. A PSD or PSB is decoded from
+    /// that buffer without a copy; other formats read it as a slice.
+    pub fn open_shared(&mut self, name: &str, bytes: Arc<Vec<u8>>, path: Option<PathBuf>) -> Result<(), String> {
+        self.open_inner(name, &bytes, Some(bytes.clone()), path, false)
+    }
+
+    /// Opens only the merged image of a PSD or PSB file, with the same title,
+    /// path and clean history as [`StudioSession::open_shared`]. The interface
+    /// offers this when the estimate of the layers passes the memory budget.
+    pub fn open_psd_merged_shared(&mut self, name: &str, bytes: Arc<Vec<u8>>, path: Option<PathBuf>) -> Result<(), String> {
+        self.open_inner(name, &bytes, Some(bytes.clone()), path, true)
+    }
+
+    fn open_inner(&mut self, name: &str, bytes: &[u8], shared: Option<Arc<Vec<u8>>>, path: Option<PathBuf>, merged_only: bool) -> Result<(), String> {
         self.open_folder = path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         let result = self.transaction("Open", |s| {
-            match studio5::open(s, name, bytes) {
-                Some(result) => result?,
-                None => {
-                    let doc = open_document_bytes(bytes, name)?;
-                    s.replace_document(doc, name, None);
-                }
+            let psd = shared.as_ref().filter(|b| b.starts_with(b"8BPS"));
+            match psd {
+                Some(bytes) if merged_only => studio5::psd::open_merged_shared(s, name, bytes.clone())?,
+                Some(bytes) => studio5::psd::open_shared(s, name, bytes.clone())?,
+                None => match studio5::open(s, name, bytes) {
+                    Some(result) => result?,
+                    None => {
+                        let doc = open_document_bytes(bytes, name)?;
+                        s.replace_document(doc, name, None);
+                    }
+                },
             }
             s.title = name.to_string();
             s.path = path;
@@ -146,7 +188,7 @@ impl StudioSession {
         let p = self.io.resolve_read(path)?;
         let bytes = self.io.read(&p)?;
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("Opened").to_string();
-        self.open_bytes(&name, &bytes, Some(p))
+        self.open_shared(&name, Arc::new(bytes), Some(p))
     }
 
     /// Runs a request of another program with its own file limits. The limits and the automatic

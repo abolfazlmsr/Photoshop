@@ -941,12 +941,25 @@ fn mode_of(s: &StudioSession, base: Option<&Import>) -> (Mode, u16) {
 
 /// Writes the document of the session.
 pub fn export(s: &StudioSession, opt: &Options) -> Result<Output, String> {
+    let mut warnings = Vec::new();
+    // Keeping the unchanged parts of the original file decodes the complete layered
+    // document a second time. On a phone that second copy is what gets the
+    // application killed while saving a large file, so past a quarter of the open
+    // budget the export writes fresh parts instead.
+    #[cfg(target_os = "android")]
+    let source = s.v5.psd.source.as_ref().filter(|f| {
+        let keep = opt.preserve && import::estimate(&f.file, false).retained() <= import::BUDGET / 4;
+        if opt.preserve && !keep {
+            warnings.push("The original file is large, so its unchanged parts were not kept; the export is a fresh file.".into());
+        }
+        keep
+    });
+    #[cfg(not(target_os = "android"))]
     let source = s.v5.psd.source.as_ref().filter(|_| opt.preserve);
     let base = source.map(|f| baseline(s, f)).transpose()?;
     let base = base.as_ref();
     let (w, h) = (s.doc.w, s.doc.h);
     let (mut mode, mut depth) = mode_of(s, base);
-    let mut warnings = Vec::new();
     let entries = order(&s.doc);
 
     // The same document gives the same bytes.

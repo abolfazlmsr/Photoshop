@@ -241,6 +241,10 @@ impl StudioSession {
     }
 
     pub fn art_history_stroke_seg(&mut self, ax: f32, ay: f32, bx: f32, by: f32, radius: u32, seed: u64) {
+        // A deferred source (large document, phone) is taken at first use.
+        if (self.art_history_snap.w, self.art_history_snap.h) != (self.doc.w, self.doc.h) {
+            self.art_history_snap = self.composite_output();
+        }
         let origin = &self.art_history_snap;
         if edit_pixels(&mut self.doc, |px, [ox, oy], masked, sel| {
             // The source image has the size of the canvas.

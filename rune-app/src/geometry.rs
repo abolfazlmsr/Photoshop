@@ -175,14 +175,131 @@ impl DocView {
         self.keep_visible(stage, doc);
     }
 
+    /// Turns the view around a stage position. `degrees` is counterclockwise, as a two-finger twist
+    /// reports it; the view angle itself is clockwise, so it goes down. The document position under
+    /// the anchor stays under the anchor.
+    pub fn rotate_at(&mut self, degrees: f32, anchor: [f32; 2], stage: [f32; 2], doc: [u32; 2]) {
+        if !degrees.is_finite() || degrees == 0.0 {
+            return;
+        }
+        let offset = [(anchor[0] - stage[0] * 0.5) / self.zoom, (anchor[1] - stage[1] * 0.5) / self.zoom];
+        let under = self.unrotate(offset);
+        let under = [self.center[0] + under[0], self.center[1] + under[1]];
+        self.angle = normalize_angle(self.angle - degrees);
+        self.fit = Fit::Free;
+        let back = self.unrotate(offset);
+        self.center = [under[0] - back[0], under[1] - back[1]];
+        self.keep_visible(stage, doc);
+    }
+
+    /// The view that Fit Screen gives for this stage, with the current angle and mirror.
+    fn home(&self, stage: [f32; 2], doc: [u32; 2]) -> DocView {
+        let mut v = DocView { fit: Fit::Screen, ..*self };
+        v.update_fit(stage, doc);
+        v
+    }
+
+    /// True when the picture is home: a cardinal angle, and either a fit mode or exactly the fit
+    /// zoom and center. The stage shows its Fit button when this is false.
+    pub fn is_home(&self, stage: [f32; 2], doc: [u32; 2]) -> bool {
+        if (self.angle / 90.0 - (self.angle / 90.0).round()).abs() * 90.0 > 0.01 {
+            return false;
+        }
+        if self.fit != Fit::Free {
+            return true;
+        }
+        let home = self.home(stage, doc);
+        (self.zoom / home.zoom - 1.0).abs() < 0.005 && distance(self.center, home.center) * self.zoom < 1.0
+    }
+
+    /// Magnetic home snap, run when a two-finger gesture ends. The angle sticks to a multiple of
+    /// 90 degrees within 4 degrees, the zoom to the fit zoom or 100 % within 4 %, and the center
+    /// to the home center within 28 stage points on each axis. When all three are home the view
+    /// becomes Fit Screen again, so it follows the stage from there.
+    pub fn settle_home(&mut self, stage: [f32; 2], doc: [u32; 2]) {
+        if stage[0] < 1.0 || stage[1] < 1.0 {
+            return;
+        }
+        let cardinal = (self.angle / 90.0).round() * 90.0;
+        if (self.angle - cardinal).abs() <= 4.0 {
+            self.angle = normalize_angle(cardinal);
+        }
+        let home = self.home(stage, doc);
+        let near = |target: f32| (self.zoom / target).ln().abs() <= 1.04f32.ln();
+        let target = [home.zoom, 1.0].into_iter().filter(|t| near(*t)).min_by(|a, b| (self.zoom / a).ln().abs().total_cmp(&(self.zoom / b).ln().abs()));
+        if let Some(target) = target {
+            self.zoom = target;
+        }
+        // The center sticks axis by axis in stage points, so a mostly-centered picture settles
+        // horizontally even while it is still off vertically, and the other way round.
+        let d = [self.center[0] - home.center[0], self.center[1] - home.center[1]];
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let f = if self.flip { -1.0 } else { 1.0 };
+        let mut on_stage = [(cos * f * d[0] - sin * d[1]) * self.zoom, (sin * f * d[0] + cos * d[1]) * self.zoom];
+        let mut snapped = [false; 2];
+        for (v, s) in on_stage.iter_mut().zip(&mut snapped) {
+            if v.abs() <= 28.0 {
+                *v = 0.0;
+                *s = true;
+            }
+        }
+        if snapped == [true, true] {
+            self.center = home.center;
+        } else if snapped != [false, false] {
+            let back = self.unrotate([on_stage[0] / self.zoom, on_stage[1] / self.zoom]);
+            self.center = [home.center[0] + back[0], home.center[1] + back[1]];
+        }
+        if self.is_home(stage, doc) {
+            self.fit = Fit::Screen;
+            self.update_fit(stage, doc);
+        } else if self.fit != Fit::Free && (self.zoom - home.zoom).abs() > 1e-6 {
+            // A zoom snapped to 100 % in a fit mode is a chosen zoom now.
+            self.fit = Fit::Free;
+        }
+    }
+
+    /// Compensates a change of the stage rectangle: `shift` is how far the stage origin moved
+    /// plus half the size change, in stage points. The picture keeps its place in the window
+    /// instead of jumping to the new stage center. Fit modes recenter by themselves.
+    pub fn stage_shifted(&mut self, shift: [f32; 2]) {
+        if self.fit != Fit::Free || shift == [0.0, 0.0] {
+            return;
+        }
+        let v = self.unrotate([shift[0] / self.zoom, shift[1] / self.zoom]);
+        self.center = [self.center[0] + v[0], self.center[1] + v[1]];
+    }
+
+    /// Keeps a recoverable part of the picture on the stage: at least 96 stage points of its
+    /// bounding box on each axis (or the whole picture, or the whole stage, when those are
+    /// smaller). The box turns with the view, so the limit moves continuously through 0 degrees
+    /// and a tall portrait stage cannot push the picture off the top or bottom.
     pub fn keep_visible(&mut self, stage: [f32; 2], doc: [u32; 2]) {
-        let slack = [stage[0] * 0.5 / self.zoom, stage[1] * 0.5 / self.zoom];
-        let edge = 48.0 / self.zoom;
-        let slack = if self.angle == 0.0 { slack } else { [slack[0].max(slack[1]); 2] };
+        if stage[0] < 1.0 || stage[1] < 1.0 || self.zoom <= 0.0 {
+            return;
+        }
+        // The unrounded transform: the whole-pixel rounding at angle 0 would make the limit jump.
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let f = if self.flip { -1.0 } else { 1.0 };
+        let m = [cos * f * self.zoom, -sin * self.zoom, sin * f * self.zoom, cos * self.zoom];
+        let t = [stage[0] * 0.5 - (m[0] * self.center[0] + m[1] * self.center[1]), stage[1] * 0.5 - (m[2] * self.center[0] + m[3] * self.center[1])];
+        let corners = Rect::new(0.0, 0.0, doc[0] as f32, doc[1] as f32)
+            .corners()
+            .map(|p| [m[0] * p[0] + m[1] * p[1] + t[0], m[2] * p[0] + m[3] * p[1] + t[1]]);
+        let Some(b) = Rect::around(&corners) else { return };
+        let mut shift = [0.0, 0.0];
         for k in 0..2 {
-            let size = doc[k] as f32;
-            let room = (slack[k] - edge).max(0.0);
-            self.center[k] = self.center[k].clamp(-room, size + room);
+            let need = 96.0f32.min(stage[k]).min(if k == 0 { b.w } else { b.h });
+            let (lo, hi) = if k == 0 { (b.x, b.right()) } else { (b.y, b.bottom()) };
+            if hi < need {
+                shift[k] = need - hi;
+            } else if lo > stage[k] - need {
+                shift[k] = stage[k] - need - lo;
+            }
+        }
+        if shift != [0.0, 0.0] {
+            // Moving the picture by `shift` on the stage moves the center the other way.
+            let v = self.unrotate([shift[0] / self.zoom, shift[1] / self.zoom]);
+            self.center = [self.center[0] - v[0], self.center[1] - v[1]];
         }
     }
 
@@ -190,6 +307,12 @@ impl DocView {
         let p = self.zoom * 100.0;
         if p >= 9.95 || (p - p.round()).abs() < 0.005 { format!("{:.0}%", p) } else { format!("{p:.1}%") }
     }
+}
+
+/// An angle in degrees brought into (-180, 180].
+pub fn normalize_angle(angle: f32) -> f32 {
+    let a = angle.rem_euclid(360.0);
+    if a > 180.0 { a - 360.0 } else { a }
 }
 
 /// The transform from document positions to stage positions: a 2 × 2 matrix and an offset.
@@ -368,5 +491,115 @@ mod tests {
         let mut v = DocView::default();
         v.update_fit([0.0, 0.0], doc);
         assert_eq!(v, DocView::default());
+    }
+
+    #[test]
+    fn a_twist_turns_the_view_counterclockwise_around_the_fingers() {
+        // Rune reports a twist counterclockwise; the view angle is clockwise.
+        let doc = [960, 600];
+        for flip in [false, true] {
+            let mut v = DocView { zoom: 1.0, center: [480.0, 300.0], angle: 10.0, flip, fit: Fit::Free };
+            let anchor = [300.0, 200.0];
+            let under = v.xform(STAGE).to_doc(anchor);
+            v.rotate_at(25.0, anchor, STAGE, doc);
+            assert_eq!(v.angle, -15.0, "flip {flip}");
+            near(v.xform(STAGE).to_doc(anchor), under);
+            v.rotate_at(-25.0, anchor, STAGE, doc);
+            assert_eq!(v.angle, 10.0);
+            near(v.xform(STAGE).to_doc(anchor), under);
+        }
+        // The angle wraps instead of growing without end.
+        let mut v = DocView { zoom: 1.0, center: [480.0, 300.0], angle: 175.0, fit: Fit::Free, ..DocView::default() };
+        v.rotate_at(-20.0, [534.0, 382.0], STAGE, doc);
+        assert_eq!(v.angle, -165.0);
+    }
+
+    #[test]
+    fn at_least_96_points_stay_visible_on_a_tall_stage_and_turned() {
+        // A portrait phone stage: much taller than wide.
+        let stage = [700.0, 1500.0];
+        let doc = [960, 600];
+        for angle in [0.0, 1.0, -1.0, 30.0, 90.0, 179.0] {
+            for d in [[1e6, 0.0], [-1e6, 0.0], [0.0, 1e6], [0.0, -1e6], [1e6, 1e6]] {
+                let mut v = DocView { zoom: 0.7, center: [480.0, 300.0], angle, fit: Fit::Free, ..DocView::default() };
+                v.pan_by(d, stage, doc);
+                let q = v.xform(stage).quad(Rect::new(0.0, 0.0, 960.0, 600.0));
+                let b = Rect::around(&q).unwrap();
+                let seen = b.intersect(&Rect::new(0.0, 0.0, stage[0], stage[1])).expect("a part is visible");
+                assert!(seen.w >= 95.0 && seen.h >= 95.0, "angle {angle} d {d:?}: {seen:?}");
+            }
+        }
+        // The limit is continuous through 0 degrees: a small turn moves the resting place a little.
+        let resting = |angle: f32| {
+            let mut v = DocView { zoom: 0.7, center: [480.0, 300.0], angle, fit: Fit::Free, ..DocView::default() };
+            v.pan_by([1e6, 1e6], stage, doc);
+            v.center
+        };
+        assert!(distance(resting(0.0), resting(0.5)) < 20.0, "{:?} {:?}", resting(0.0), resting(0.5));
+        // A picture smaller than 96 points stays whole instead of being pushed around.
+        let mut v = DocView { zoom: 0.05, center: [480.0, 300.0], fit: Fit::Free, ..DocView::default() };
+        v.pan_by([1e6, 0.0], stage, doc);
+        let b = Rect::around(&v.xform(stage).quad(Rect::new(0.0, 0.0, 960.0, 600.0))).unwrap();
+        assert!(b.right() >= 47.0 && b.x < stage[0], "{b:?}");
+    }
+
+    #[test]
+    fn the_home_snap_settles_angle_zoom_and_center() {
+        let doc = [960, 600];
+        let mut home = DocView { fit: Fit::Screen, ..DocView::default() };
+        home.update_fit(STAGE, doc);
+        // Near home on every axis: all three stick and the view is Fit Screen again.
+        let mut v = DocView {
+            zoom: home.zoom * 1.03,
+            center: [home.center[0] + 20.0 / home.zoom, home.center[1] - 25.0 / home.zoom],
+            angle: 3.0,
+            fit: Fit::Free,
+            ..DocView::default()
+        };
+        assert!(!v.is_home(STAGE, doc));
+        v.settle_home(STAGE, doc);
+        assert_eq!((v.angle, v.fit), (0.0, Fit::Screen));
+        assert!((v.zoom - home.zoom).abs() < 1e-6 && distance(v.center, home.center) < 0.01, "{v:?} {home:?}");
+        assert!(v.is_home(STAGE, doc));
+        // A quarter turn is home too, at the turned fit.
+        let mut turned = DocView { fit: Fit::Screen, angle: 90.0, ..DocView::default() };
+        turned.update_fit(STAGE, doc);
+        let mut v = DocView { angle: 87.0, zoom: turned.zoom * 1.02, fit: Fit::Free, ..turned };
+        v.settle_home(STAGE, doc);
+        assert_eq!((v.angle, v.fit), (90.0, Fit::Screen));
+        // The center sticks on one axis only when the other is far.
+        let mut v = DocView { center: [home.center[0] + 10.0 / home.zoom, home.center[1] + 300.0], fit: Fit::Free, ..home };
+        v.settle_home(STAGE, doc);
+        assert!((v.center[0] - home.center[0]).abs() < 0.01 && (v.center[1] - home.center[1] - 300.0).abs() < 0.01, "{v:?}");
+        assert_eq!(v.fit, Fit::Free);
+        // The zoom sticks to 100 % near it, and stays free.
+        let mut v = DocView { zoom: 0.97, center: [100.0, 100.0], fit: Fit::Free, ..DocView::default() };
+        v.settle_home(STAGE, doc);
+        assert_eq!((v.zoom, v.fit), (1.0, Fit::Free));
+        // Far from everything, nothing sticks.
+        let mut v = DocView { zoom: 2.0, center: [100.0, 100.0], angle: 20.0, fit: Fit::Free, ..DocView::default() };
+        v.settle_home(STAGE, doc);
+        assert_eq!((v.zoom, v.center, v.angle), (2.0, [100.0, 100.0], 20.0));
+    }
+
+    #[test]
+    fn a_stage_resize_keeps_the_picture_in_its_place() {
+        let doc = [960, 600];
+        for angle in [0.0, 30.0] {
+            let mut v = DocView { zoom: 1.3, center: [400.0, 250.0], angle, fit: Fit::Free, ..DocView::default() };
+            let p = [480.0, 300.0];
+            let before = v.xform(STAGE).to_stage(p);
+            // The stage grows by [120, -80] and its origin moves by [40, 10].
+            let (origin, growth) = ([40.0, 10.0], [120.0, -80.0]);
+            v.stage_shifted([origin[0] + growth[0] * 0.5, origin[1] + growth[1] * 0.5]);
+            let after = v.xform([STAGE[0] + growth[0], STAGE[1] + growth[1]]).to_stage(p);
+            // In window points (stage position plus origin) the picture did not move.
+            near([after[0] + origin[0], after[1] + origin[1]], before);
+            let _ = doc;
+        }
+        // A fit mode recenters by itself and ignores the shift.
+        let mut v = DocView { fit: Fit::Screen, ..DocView::default() };
+        v.stage_shifted([100.0, 50.0]);
+        assert_eq!(v.center, [0.0, 0.0]);
     }
 }

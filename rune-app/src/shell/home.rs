@@ -1,11 +1,12 @@
 //! The start screen: new document, open a file, sample picture and recent files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rattlecraft_engine::color::Rgba8;
 use rattlecraft_engine::session::StudioSession;
+use rattlecraft_engine::studio5::psd;
 use rune::{El, Tx, col, el, row, text};
 
 use crate::app::AppState;
@@ -21,30 +22,56 @@ const ROWS: usize = 8;
 /// Size of the small pictures in the list.
 const PICTURE: [f32; 2] = [48.0, 36.0];
 /// A larger file has no picture in the list, because it takes too long to read.
+/// A PSD or PSB file is the exception: its picture comes from the merged image
+/// alone (`psd::preview_shared` decodes sampled rows, no layer), so a large
+/// layered file still gets a picture without opening the document.
 const LARGEST_FILE: u64 = 40_000_000;
+const LARGEST_PSD: u64 = 128_000_000;
 
 /// The small picture of a file.
 #[derive(Clone)]
 enum Small {
-    /// Another thread reads the file now.
+    /// The one worker reads the file now, or it waits in the queue.
     Reads,
     /// The file has no picture, or the file does not exist.
     None,
     Ready([u32; 2], Vec<u8>),
 }
 
-static PICTURES: LazyLock<Mutex<HashMap<PathBuf, Small>>> = LazyLock::new(Mutex::default);
-
-fn keep(path: &Path, s: Small) {
-    if let Ok(mut all) = PICTURES.lock() {
-        all.insert(path.to_path_buf(), s);
-    }
+/// All pictures, the queue of files that wait for one, and whether the single
+/// worker runs. One worker for the whole list: opening every recent file at
+/// once (the old behaviour) decoded up to eight documents in parallel on a
+/// phone, next to whatever document is already open.
+#[derive(Default)]
+struct Pictures {
+    done: HashMap<PathBuf, Small>,
+    queue: VecDeque<PathBuf>,
+    working: bool,
 }
 
+static PICTURES: LazyLock<Mutex<Pictures>> = LazyLock::new(Mutex::default);
+
 fn read_picture(path: &Path) -> Small {
-    let small_enough = crate::platform::size(path).is_some_and(|n| n <= LARGEST_FILE);
+    let Some(size) = crate::platform::size(path) else { return Small::None };
+    if size > LARGEST_PSD {
+        return Small::None;
+    }
+    let Ok(bytes) = crate::platform::read(path) else { return Small::None };
+    if bytes.starts_with(b"8BPS") {
+        // Merged image only, sampled rows: a few megabytes at any canvas size,
+        // and no layer of the document is decoded for a list picture.
+        let Ok(preview) = psd::preview_shared(Arc::new(bytes), 96) else { return Small::None };
+        if preview.w == 0 || preview.h == 0 || preview.data.len() != preview.w as usize * preview.h as usize * 4 {
+            return Small::None;
+        }
+        return Small::Ready([preview.w, preview.h], preview.data);
+    }
+    if size > LARGEST_FILE {
+        return Small::None;
+    }
     let mut s = StudioSession::new_blank("", 1, 1, Rgba8::transparent());
-    if !small_enough || s.open_path(path).is_err() {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if s.open_bytes(&name, &bytes, None).is_err() {
         return Small::None;
     }
     let doc = [s.doc.w.max(1), s.doc.h.max(1)];
@@ -54,23 +81,60 @@ fn read_picture(path: &Path) -> Small {
     Small::Ready(size, data)
 }
 
-/// The picture of a recent file. Another thread reads the file, so the window does not wait for a large document.
+/// The worker: takes one file after the other from the queue until it is empty.
+fn work_queue() {
+    loop {
+        let next = {
+            let Ok(mut all) = PICTURES.lock() else { return };
+            match all.queue.pop_front() {
+                Some(path) => path,
+                None => {
+                    all.working = false;
+                    return;
+                }
+            }
+        };
+        // A damaged file must not leave the row in the state "reads", and must
+        // not stop the pictures of the files after it.
+        let picture = std::panic::catch_unwind(|| read_picture(&next)).unwrap_or(Small::None);
+        if let Ok(mut all) = PICTURES.lock() {
+            // The list of recent files is short; old pictures do not pile up.
+            if all.done.len() > 32 {
+                all.done.retain(|_, s| matches!(s, Small::Reads));
+            }
+            all.done.insert(next, picture);
+        }
+    }
+}
+
+/// The picture of a recent file. The single worker reads the files one after
+/// the other, so the window does not wait and the phone never decodes several
+/// documents at the same time for this list.
 fn picture(ui: &Ui, path: &Path) -> Small {
-    if let Some(s) = PICTURES.lock().ok().and_then(|all| all.get(path).cloned()) {
-        return s;
-    }
+    let start_worker = {
+        let Ok(mut all) = PICTURES.lock() else { return Small::None };
+        if let Some(s) = all.done.get(path) {
+            return s.clone();
+        }
+        all.done.insert(path.to_path_buf(), Small::Reads);
+        all.queue.push_back(path.to_path_buf());
+        if ui.s.headless {
+            // Without a window the picture is ready at once (tests, scenes).
+            false
+        } else if all.working {
+            false
+        } else {
+            all.working = true;
+            true
+        }
+    };
     if ui.s.headless {
-        let s = read_picture(path);
-        keep(path, s.clone());
-        return s;
+        work_queue();
+        return PICTURES.lock().ok().and_then(|all| all.done.get(path).cloned()).unwrap_or(Small::None);
     }
-    keep(path, Small::Reads);
-    let path = path.to_path_buf();
-    crate::platform::spawn(move || {
-        // A damaged file must not leave the row in the state "reads".
-        let s = std::panic::catch_unwind(|| read_picture(&path)).unwrap_or(Small::None);
-        keep(&path, s);
-    });
+    if start_worker {
+        crate::platform::spawn(work_queue);
+    }
     Small::Reads
 }
 
@@ -78,7 +142,8 @@ fn open_recent(st: &mut AppState, path: &Path) {
     if crate::platform::exists(path) {
         // The picture can be different after the person works on the file.
         if let Ok(mut all) = PICTURES.lock() {
-            all.remove(path);
+            all.done.remove(path);
+            all.queue.retain(|p| p != path);
         }
         st.open_file(path);
     } else {
@@ -185,6 +250,12 @@ pub fn view(ui: &Ui, area: Rect) -> El {
         .child(list)
         .child(ui.gap(24.0))
         .child(tips(ui));
+    // A file that opens in the background shows its progress and Cancel here
+    // too; the status bar with the same line is not on the start screen.
+    let column = match crate::jobs::line(ui) {
+        Some(line) => column.child(ui.gap(16.0)).child(line),
+        None => column,
+    };
     el().key("home").absolute(area.x, area.y).size(area.w, area.h).fill(t.stage).child(column)
 }
 
@@ -229,5 +300,27 @@ mod tests {
         std::fs::write(&text, b"this is not a picture").unwrap();
         assert!(matches!(read_picture(&text), Small::None));
         assert!(matches!(read_picture(&dir), Small::None));
+    }
+
+    #[test]
+    fn a_psd_picture_comes_from_the_merged_image_and_the_queue_drains() {
+        let dir = crate::dialogs::path::sample_folder("home-psd-picture");
+        let psd = dir.join("Layers.psd");
+        let mut s = StudioSession::new_blank("Layers", 64, 40, Rgba8::new(200, 30, 30, 255));
+        s.dirty = false;
+        s.save_path(&psd, &serde_json::json!({})).unwrap();
+        let Small::Ready(size, data) = read_picture(&psd) else { panic!("no PSD picture") };
+        assert!(size[0] <= 96 && size[1] <= 96 && data.len() == (size[0] * size[1] * 4) as usize);
+        // The queue takes the files one after the other and ends not working.
+        {
+            let mut all = PICTURES.lock().unwrap();
+            all.queue = [psd.clone(), dir.join("Meadow.png"), dir.join("gone.png")].into_iter().collect();
+            all.working = true;
+        }
+        work_queue();
+        let all = PICTURES.lock().unwrap();
+        assert!(!all.working && all.queue.is_empty());
+        assert!(matches!(all.done.get(&psd), Some(Small::Ready(..))));
+        assert!(matches!(all.done.get(&dir.join("gone.png")), Some(Small::None)));
     }
 }
