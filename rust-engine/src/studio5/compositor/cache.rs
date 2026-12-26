@@ -12,6 +12,9 @@ use super::buffer::{Buf, Plane};
 use crate::rt_core::raster::Surface;
 
 /// The default memory limit in bytes.
+#[cfg(target_os = "android")]
+pub const DEFAULT_LIMIT: usize = 96 << 20;
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_LIMIT: usize = 384 << 20;
 
 #[derive(Clone)]

@@ -15,6 +15,9 @@ use crate::rt_core::raster::Surface;
 use crate::session::StudioSession;
 
 pub const DEFAULT_MAX_STEPS: usize = 50;
+#[cfg(target_os = "android")]
+pub const DEFAULT_MEMORY_BUDGET: usize = 256 << 20;
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_MEMORY_BUDGET: usize = 1 << 30;
 /// The largest number of steps that a caller can set.
 pub const MAX_STEPS: usize = 1000;

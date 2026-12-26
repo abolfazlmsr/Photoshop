@@ -42,6 +42,9 @@ use crate::studio5::{AreaState, Chunk, smart, typography};
 use crate::text_engine::{TextAlign, TypeFont, TypeLayerSpec};
 
 /// The largest size of all decoded layers together.
+#[cfg(target_os = "android")]
+const BUDGET: u64 = 450 << 20;
+#[cfg(not(target_os = "android"))]
 const BUDGET: u64 = 4 << 30;
 
 /// Everything in a file that the session has a place for.
