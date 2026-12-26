@@ -908,6 +908,7 @@ fn dial(ui: &Ui, id: u32, azimuth: f32, elevation: f32) -> El {
         .fill(t.control)
         .help("Drag to move the light. The center is above the object, the edge is the horizon.")
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| {
             let (x, y) = (d.x - c, d.y - c);
             let near = (x.hypot(y) / r).min(1.0);

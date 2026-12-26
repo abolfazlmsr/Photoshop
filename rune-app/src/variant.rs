@@ -1,20 +1,18 @@
 //! Which Android build this is.
 //!
-//! Two separate applications are built from this same source, so that they
-//! install side by side and never update over each other:
+//! One Android application is built from this source:
 //!
-//! - **Photoshop Mobile** (`variant-mobile`): the desktop workspace with a
-//!   phone-adjusted density and defaults.
-//! - **Photoshop Mobile DD** (`variant-dd`): DD = Desktop Design. The full
-//!   desktop layout, scaled down to fit the phone screen like a browser in
-//!   desktop mode.
+//! - **Photoshop Mobile** (`variant-dd`): the full desktop layout
+//!   (Desktop Design), scaled down to fit the phone screen like a
+//!   browser in desktop mode. The former drawer variant was removed;
+//!   the package keeps the DD identity so it updates that install.
 //!
 //! Without either feature this is the desktop / web program and nothing here
 //! changes its behaviour.
 
 /// True in the Photoshop Mobile build.
-pub const MOBILE: bool = cfg!(feature = "variant-mobile");
-/// True in the Photoshop Mobile DD (Desktop Design) build.
+pub const MOBILE: bool = false;
+/// True in the Photoshop Mobile (Desktop Design) build.
 pub const DESKTOP_DESIGN: bool = cfg!(feature = "variant-dd");
 /// True in either Android variant build.
 pub const ANDROID_VARIANT: bool = MOBILE || DESKTOP_DESIGN;
@@ -23,7 +21,7 @@ pub const ANDROID_VARIANT: bool = MOBILE || DESKTOP_DESIGN;
 pub const APP_NAME: &str = if MOBILE {
     "Photoshop Mobile"
 } else if DESKTOP_DESIGN {
-    "Photoshop Mobile DD"
+    "Photoshop Mobile"
 } else {
     "RattleCraft"
 };

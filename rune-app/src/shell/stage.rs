@@ -122,6 +122,10 @@ pub fn view(ui: &Ui, a: &Areas) -> El {
     if let Some(bar) = taskbar::view(ui, a) {
         stage = stage.child(bar);
     }
+    // Holds the phone keyboard open while typing on the picture.
+    if let Some(caret) = crate::tools::type_::ime_caret(ui, &xf) {
+        stage = stage.child(caret);
+    }
     if !s.view.rulers || s.view.clean {
         return stage;
     }

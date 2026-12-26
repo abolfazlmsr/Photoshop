@@ -6,7 +6,7 @@ use rune::time::Instant;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Drag, El, Icon, Phase, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle, WheelEvent, col, el, icon, row, text};
+use rune::{Color, Cursor, Drag, El, EnterKeyHint, Icon, InputMode, Phase, Pixels, ScrollSpec, SurfaceFit, TextEdit, TextStyle, WheelEvent, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use super::icons;
@@ -359,13 +359,25 @@ impl<'a> Ui<'a> {
 
     // ---- Fields ----
 
-    fn typing_input(&self, w: f32) -> El {
+    pub fn typing_input(&self, w: f32) -> El {
+        // Autofocus opens the phone keyboard at once; Done/Enter and
+        // losing focus both commit, so a typed number always lands.
         el().w(w).child(
             TextInput::new(&self.s.controls.typing_edit.0)
                 .placeholder("")
+                .input_mode(InputMode::Decimal)
+                .enter_key_hint(EnterKeyHint::Done)
+                .select_all_on_focus(true)
                 .on_edit(|st: &mut AppState| &mut st.controls.typing_edit.0)
+                .on_submit(|st: &mut AppState, _| st.commit_typing())
                 .build(self.kit)
                 .key("typing-input")
+                .autofocus()
+                .on_focus_change(|st: &mut AppState, focused, _| {
+                    if !focused {
+                        st.commit_typing();
+                    }
+                })
                 .w(w),
         )
     }
@@ -395,6 +407,7 @@ impl<'a> Ui<'a> {
             .hover(t.control_hover)
             .cursor(Cursor::Pointer)
             .hit()
+            .touch_drag_axis(true)
             .on_drag(move |st: &mut AppState, d: &mut Drag, _| match d.phase {
                 Phase::Down => st.controls.scrub = Some(Scrub { from: n.value, start_x: d.x, live: false }),
                 Phase::Move => {
@@ -539,6 +552,7 @@ impl<'a> Ui<'a> {
             .h(size::ROW_H)
             .gap(4.0)
             .hit()
+            .touch_drag_axis(true)
             .on_drag(move |st: &mut AppState, d: &mut Drag, _| {
                 let v = n.at((d.x - KNOB * 0.5) / travel);
                 match d.phase {
@@ -716,7 +730,30 @@ impl<'a> Ui<'a> {
 
     /// A text field. `edit` and `get` must refer to the same text in the state.
     pub fn input(&self, key: &str, edit: &TextEdit, placeholder: &str, w: f32, get: impl Fn(&mut AppState) -> &mut TextEdit + 'static) -> El {
-        el().w(w).child(TextInput::new(edit).placeholder(placeholder).on_edit(get).build(self.kit).key(key.to_string()).w(w))
+        // A rename/hex field that replaced a label is a typing field:
+        // focus it at once (phone keyboard opens) and commit on
+        // Done/Enter or when focus leaves. Plain search/name fields
+        // keep tap-to-focus so dialogs do not steal the keyboard.
+        let typing = self.s.controls.typing.is_some();
+        let field = TextInput::new(edit)
+            .placeholder(placeholder)
+            .enter_key_hint(EnterKeyHint::Done)
+            .select_all_on_focus(typing)
+            .on_edit(get)
+            .on_submit(|st: &mut AppState, _| st.commit_typing())
+            .build(self.kit)
+            .key(key.to_string())
+            .w(w);
+        let field = if typing {
+            field.autofocus().on_focus_change(|st: &mut AppState, focused, _| {
+                if !focused {
+                    st.commit_typing();
+                }
+            })
+        } else {
+            field
+        };
+        el().w(w).child(field)
     }
 
     // ---- Containers ----

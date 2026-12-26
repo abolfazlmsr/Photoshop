@@ -111,6 +111,7 @@ pub fn view(
         .role("slider")
         .size(w, GRAPH_H + 18.0)
         .hit()
+        .touch_drags_at_once()
         .on_drag(drag(0..3, Box::new(set.clone())))
         .child(el().absolute(0.0, 0.0).size(w, GRAPH_H).radius(size::R_FIELD).fill(t.control));
     if let Some(c) = counts {
@@ -125,7 +126,7 @@ pub fn view(
         graph = graph.child(handle(ui, position(v, w), GRAPH_H + 3.0, fill));
     }
     let mut output =
-        el().key(format!("{key}-output-strip")).role("slider").size(w, STRIP_H + 18.0).hit().on_drag(drag(3..5, Box::new(set.clone()))).child(
+        el().key(format!("{key}-output-strip")).role("slider").size(w, STRIP_H + 18.0).hit().touch_drags_at_once().on_drag(drag(3..5, Box::new(set.clone()))).child(
             el().absolute(PAD, 0.0)
                 .size(w - 2.0 * PAD, STRIP_H)
                 .radius(3.0)

@@ -3,7 +3,7 @@
 //! `app` holds the state. `shell` builds the window from it. `commands` runs what a person asks for. The engine in
 //! `rust-engine` does all work on documents.
 
-use rune::{App, AppSpec, ColorScheme};
+use rune::{App, AppSpec, ColorScheme, Ime};
 
 mod app;
 #[cfg(target_os = "android")]
@@ -74,7 +74,7 @@ pub fn start() {
         scenes: scenes::all(),
         ..AppSpec::new(variant::APP_NAME, size, init, shell::view)
     };
-    let app = App::new(spec).color_scheme(ColorScheme::Dark).on_quit_request(dialogs::close::on_quit_request).on_open_files(open_files);
+    let app = App::new(spec).on_ime(|st: &mut AppState, ime: &Ime, _| tools::type_::ime(st, ime)).color_scheme(ColorScheme::Dark).on_quit_request(dialogs::close::on_quit_request).on_open_files(open_files);
     // Without a window, `rattlecraft-cli control` does the same work.
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     match control::options(std::env::args_os().skip(1)) {

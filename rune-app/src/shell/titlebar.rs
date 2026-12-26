@@ -141,8 +141,8 @@ fn layouts(ui: &Ui, r: Rect) -> El {
             }))
         });
         let export_w = Ui::btn_w("Export");
-        let x = r.w - 12.0 - export_w - 8.0 - w;
-        ui.popover("layouts-list", [x, r.h - 4.0], [180.0, LIST.len() as f32 * size::MENU_ROW_H + 12.0], list, |st| st.controls.open_select = None);
+        let x = r.x + r.w - 12.0 - export_w - 8.0 - w;
+        ui.popover("layouts-list", [x, r.y + r.h - 4.0], [180.0, LIST.len() as f32 * size::MENU_ROW_H + 12.0], list, |st| st.controls.open_select = None);
     }
     row()
         .key(LAYOUTS)

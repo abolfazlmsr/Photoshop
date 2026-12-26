@@ -531,9 +531,10 @@ pub fn view(ui: &Ui) -> Option<El> {
     let s = ui.s;
     let menu = s.menu.open?;
     let (_, _, x, _) = titles().nth(menu)?;
+    let [in_t, _, _, in_l] = s.insets.get();
     let mut out = motion::layer(el().key("menu-layer"))
-        .absolute(0.0, size::TITLE_H)
-        .size(ui.win[0], ui.win[1] - size::TITLE_H)
+        .absolute(in_l, in_t + size::TITLE_H)
+        .size(ui.win[0] - in_l, ui.win[1] - in_t - size::TITLE_H)
         .hit()
         .on_press(|st: &mut AppState| st.menu.close());
     let mut list = lines(s, &LAYOUT[menu]);
@@ -541,6 +542,7 @@ pub fn view(ui: &Ui) -> Option<El> {
     for level in 0.. {
         let open = s.menu.path.get(level).copied();
         let (w, h) = extent(&list, ui.win[1] - size::TITLE_H - 12.0);
+        let w = w.min((ui.win[0] - in_l - 16.0).max(160.0));
         // A submenu goes to the left side if there is no space at the right side.
         let pos = [
             if at[0] + w > ui.win[0] - 8.0 { (ui.win[0] - 8.0 - w).max(8.0) } else { at[0] },

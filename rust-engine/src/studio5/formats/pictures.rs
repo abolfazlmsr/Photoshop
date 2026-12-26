@@ -10,6 +10,9 @@ use crate::rt_core::geom::MAX_DIM;
 use crate::rt_core::raster::Surface;
 
 /// The limit in bytes for the decoded pixels of all layers of one file.
+#[cfg(target_os = "android")]
+pub(super) const MAX_BYTES: u64 = 600 << 20;
+#[cfg(not(target_os = "android"))]
 pub(super) const MAX_BYTES: u64 = 2 << 30;
 
 /// Checks the sides of a picture.

@@ -1120,6 +1120,7 @@ fn dial(ui: &Ui, value: f32, set: impl Fn(&mut AppState, f32, Edit) + 'static) -
         .fill(t.control)
         .hover(t.control_hover)
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| {
             let (dx, dy) = (d.x - c, c - d.y);
             let v = if dx.abs() + dy.abs() < 1.0 { value } else { dy.atan2(dx).to_degrees().round() };
@@ -1849,6 +1850,7 @@ fn range_control(ui: &Ui, key: &str, name: &str, channel: usize, r: [u8; 4]) -> 
         .w(RIGHT)
         .h(BAR + 16.0)
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| {
             let v = ((d.x - PAD) / track * 255.0).clamp(0.0, 255.0);
             if matches!(d.phase, Phase::Down) {

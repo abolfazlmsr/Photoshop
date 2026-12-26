@@ -150,6 +150,8 @@ pub struct AppState {
     /// The UI zoom of the last view (Android variants scale the desktop
     /// layout to the phone; see `crate::variant`). `1.0` elsewhere.
     pub ui_zoom: Cell<f32>,
+    /// The person's own UI zoom multiplier (pinch outside the canvas).
+    pub ui_zoom_user: Cell<f32>,
     /// Height of the on-screen keyboard in layout points (0 when hidden).
     pub keyboard: Cell<f32>,
 
@@ -228,6 +230,7 @@ impl AppState {
             workspace: Cell::new(None),
             insets: Cell::new([0.0; 4]),
             ui_zoom: Cell::new(1.0),
+            ui_zoom_user: Cell::new(1.0),
             keyboard: Cell::new(0.0),
             controls: ControlState::default(),
             tools: ToolState::default(),
@@ -392,7 +395,19 @@ impl AppState {
         let mut session = StudioSession::new_blank("Untitled", 1, 1, Rgba8::transparent());
         session.foreground = self.session().foreground;
         session.background = self.session().background;
-        match session.open_path(path) {
+        // A huge picture must fail with a message, never take the app down:
+        // refuse work that cannot fit in phone memory before decoding it,
+        // and turn any decoder panic into the same kind of message.
+        if let Some(why) = too_large_to_open(path) {
+            self.error(format!("Cannot open {}. {why}", path.file_name().unwrap_or_default().to_string_lossy()));
+            return false;
+        }
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.open_path(path)));
+        let opened = match opened {
+            Ok(result) => result,
+            Err(_) => Err("the file could not be read safely (it may be damaged or too large for this phone)".to_string()),
+        };
+        match opened {
             Ok(()) => {
                 self.remember(path);
                 self.add_doc(session);
@@ -924,5 +939,62 @@ mod tests {
         s.add_doc(StudioSession::new_blank("Third", 20, 10, Rgba8::white()));
         assert!(!s.home);
         assert_eq!(s.docs.len(), 1);
+    }
+}
+
+/// Why a file is refused before decoding, when its picture cannot fit in
+/// the memory a phone can give one application. PSD and PSB headers carry
+/// the size, so they are judged exactly; other files by their byte size.
+fn too_large_to_open(path: &Path) -> Option<String> {
+    // Decoded layers, the composite, thumbnails and one history copy need
+    // several times the raw pixels; keep the raw estimate conservative.
+    const MAX_RAW_BYTES: u64 = 700 * 1024 * 1024;
+    const MAX_FILE_BYTES: u64 = 400 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Some(format!("the file is {} MB, too large to open on this phone", meta.len() / (1024 * 1024)));
+    }
+    let mut head = [0u8; 26];
+    {
+        use std::io::Read;
+        std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    }
+    if &head[0..4] == b"8BPS" {
+        let channels = u16::from_be_bytes([head[12], head[13]]) as u64;
+        let height = u32::from_be_bytes([head[14], head[15], head[16], head[17]]) as u64;
+        let width = u32::from_be_bytes([head[18], head[19], head[20], head[21]]) as u64;
+        let depth = u16::from_be_bytes([head[22], head[23]]) as u64;
+        // Layers multiply this; the file size bounds how many there can be,
+        // so judge by pixels times channels and by pixels alone as well.
+        let raw = width.saturating_mul(height).saturating_mul(channels.max(4)).saturating_mul((depth / 8).max(1));
+        if width == 0 || height == 0 || raw > MAX_RAW_BYTES {
+            return Some(format!(
+                "the picture is {width} x {height} with {channels} channels, too large to open on this phone"
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod open_size_tests {
+    use super::too_large_to_open;
+
+    fn psd_head(width: u32, height: u32, channels: u16) -> std::path::PathBuf {
+        let mut head = vec![0u8; 26];
+        head[0..4].copy_from_slice(b"8BPS");
+        head[12..14].copy_from_slice(&channels.to_be_bytes());
+        head[14..18].copy_from_slice(&height.to_be_bytes());
+        head[18..22].copy_from_slice(&width.to_be_bytes());
+        head[22..24].copy_from_slice(&8u16.to_be_bytes());
+        let path = std::env::temp_dir().join(format!("rattlecraft-open-size-{width}x{height}.psd"));
+        std::fs::write(&path, head).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_huge_psd_is_refused_before_decoding() {
+        assert!(too_large_to_open(&psd_head(20_000, 20_000, 4)).is_some());
+        assert!(too_large_to_open(&psd_head(4_000, 3_000, 4)).is_none());
     }
 }

@@ -407,6 +407,7 @@ fn drag_area(key: &str, dim: [f32; 2], px: &Pixels, mix: Mix, at: fn(Mix, [f32; 
         .size(dim[0], dim[1])
         .cursor(Cursor::Crosshair)
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| {
             let p = [(d.x / dim[0]).clamp(0.0, 1.0), (d.y / dim[1]).clamp(0.0, 1.0)];
             match d.phase {

@@ -1,7 +1,7 @@
 //! Type layers. A person types on the picture: the keys go to the text at the caret, and the layer changes at once.
 
 use rattlecraft_engine::text_engine::{TextAlign, TypeFont, TypeLayerSpec};
-use rune::{El, Key, KeyEvent, LineCap, Shape};
+use rune::{El, Ime, Key, KeyEvent, LineCap, Mods, Shape, el};
 
 use super::{StageInput, Tool, handles, input::key_name};
 use crate::app::AppState;
@@ -347,6 +347,44 @@ pub fn overlay(ui: &Ui, _tool: Tool, xf: &ViewXform, mut shape: Shape) -> Shape 
     let shape = handles::frame(shape, &q, true);
     let (a, b) = (xf.to_stage(top), xf.to_stage([top[0], top[1] + h]));
     shape.line(a, b, 3.0, LineCap::Butt, handles::DARK).line(a, b, 1.5, LineCap::Butt, handles::LIGHT)
+}
+
+/// Soft-keyboard (IME) input while typing on the picture. Without an
+/// `ime_cursor` element Android never opens the keyboard for the text
+/// tool, so the stage shows one at the caret (see `ime_caret`).
+pub fn ime(st: &mut AppState, ime: &Ime) -> bool {
+    if st.tools.type_.typing.is_none() {
+        return false;
+    }
+    match ime {
+        Ime::Commit(text) => {
+            // Newlines arrive as commits on some keyboards.
+            for part in text.split_inclusive('\n') {
+                if let Some(word) = part.strip_suffix('\n') {
+                    if !word.is_empty() {
+                        key(st, &KeyEvent { key: Key::Text(word.to_string()), mods: Mods::default() });
+                    }
+                    key(st, &KeyEvent { key: Key::Enter, mods: Mods::default() });
+                } else if !part.is_empty() {
+                    key(st, &KeyEvent { key: Key::Text(part.to_string()), mods: Mods::default() });
+                }
+            }
+            true
+        }
+        // Composition preview is not spliced into the layer; the commit
+        // that follows carries the final text.
+        Ime::Preedit(..) | Ime::Select(_) | Ime::Enabled | Ime::Disabled => true,
+    }
+}
+
+/// The invisible caret element that holds the phone keyboard open
+/// while typing, at the caret position in stage coordinates.
+pub fn ime_caret(ui: &Ui, xf: &ViewXform) -> Option<El> {
+    let t = ui.s.tools.type_.typing.as_ref()?;
+    let spec = ui.s.session().type_specs.get(&t.layer)?;
+    let (top, h) = caret_place(spec, t.caret);
+    let a = xf.to_stage(top);
+    Some(el().key("type-ime-caret").absolute(a[0], a[1]).size(2.0, (h * xf.zoom).max(12.0)).ime_cursor())
 }
 
 pub fn cancel(st: &mut AppState, _tool: Tool) -> bool {

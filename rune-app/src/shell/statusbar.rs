@@ -31,15 +31,38 @@ pub fn view(ui: &Ui, r: Rect) -> El {
                 });
             })
             .child(if ui.is_typing("status-zoom") {
-                small(format!("{}| %", s.controls.typing_edit.0.text)).color(t.text)
+                ui.typing_input(72.0)
             } else {
-                small(v.zoom_label()).color(t.text2)
+                el().child(small(v.zoom_label()).color(t.text2))
             }),
     );
     if v.angle != 0.0 {
         left = left.child(small(format!("{:.0}°", v.angle)));
     }
     left = left.child(small(format!("{w} × {h} px")));
+    // Whole-interface zoom, for fingers: pinch anywhere does the same.
+    for (key, label, factor) in [("ui-zoom-out", "UI −", 1.0f32 / 1.2), ("ui-zoom-in", "UI +", 1.2f32)] {
+        left = left.child(
+            row().key(key).role("button").help("Zoom the whole interface. Pinching anywhere does the same.")
+                .h(18.0).px(6.0).items_center().radius(4.0).hover(t.press).hit()
+                .on_press(move |st: &mut AppState| {
+                    st.ui_zoom_user.set((st.ui_zoom_user.get() * factor).clamp(0.5, 3.0));
+                    st.touch();
+                })
+                .child(small(label.to_string()).color(t.text2)),
+        );
+    }
+    if (s.ui_zoom_user.get() - 1.0).abs() > 0.01 {
+        left = left.child(
+            row().key("ui-zoom-reset").role("button").help("Reset the interface zoom.")
+                .h(18.0).px(6.0).items_center().radius(4.0).hover(t.press).hit()
+                .on_press(|st: &mut AppState| {
+                    st.ui_zoom_user.set(1.0);
+                    st.touch();
+                })
+                .child(small(format!("{:.0}%", s.ui_zoom_user.get() * 100.0)).color(t.text2)),
+        );
+    }
     if r.w >= 800.0 {
         left = left.child(small(s.session().mode_badge().replace('/', " ")));
     }

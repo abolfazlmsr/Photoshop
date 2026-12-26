@@ -51,6 +51,8 @@ pub fn areas(s: &AppState) -> Areas {
     // On a phone the bars must stay clear of the status bar, the display
     // cutout and the navigation buttons; the insets are zero on the desktop.
     let [in_t, in_r, in_b, in_l] = s.insets.get();
+    // The soft keyboard covers the bottom like the navigation bar does.
+    let in_b = in_b.max(s.keyboard.get());
     let (x0, y0) = (in_l.max(0.0), in_t.max(0.0));
     let w = (win_w - in_l.max(0.0) - in_r.max(0.0)).max(1.0);
     let h = (win_h - in_t.max(0.0) - in_b.max(0.0)).max(1.0);
@@ -73,7 +75,7 @@ pub fn areas(s: &AppState) -> Areas {
     let tools_w = if crate::variant::MOBILE { 40.0 } else { size::TOOLS_W };
     let rail_w = if crate::variant::MOBILE { 36.0 } else { size::RAIL_W };
     // Panel content has a fixed width, so the dock never shrinks below it.
-    let dock_w = if crate::variant::MOBILE { size::DOCK_W } else { size::DOCK_W.min((w * 0.42).max(size::DOCK_W)) };
+    let dock_w = size::DOCK_W.min((w * 0.42).max(200.0));
     a.tools = Rect::new(x0, top, tools_w, main_h);
     let side = match s.workspace.get() {
         Some(side) => {
@@ -129,14 +131,18 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let (rw, rh) = cx.window_size();
         let prev = s.ui_zoom.get();
         let (pw, ph) = (rw * prev, rh * prev);
-        let k = crate::variant::ui_zoom(pw, ph);
+        let k = (crate::variant::ui_zoom(pw, ph) * s.ui_zoom_user.get()).clamp(0.15, 2.0);
         cx.zoom(k);
         s.ui_zoom.set(k);
     }
     let (w, h) = cx.window_size();
     s.win.set([w, h]);
-    s.insets.set(cx.safe_area());
-    s.keyboard.set(cx.keyboard_inset());
+    // Rune reports insets in unzoomed logical points, but the layout
+    // above runs in zoomed points: divide, or the bars stay under the
+    // status bar and navigation buttons by the zoom factor.
+    let k = s.ui_zoom.get().max(0.05);
+    s.insets.set(cx.safe_area().map(|v| v / k));
+    s.keyboard.set(cx.keyboard_inset() / k);
     let place = s.dialog.as_ref().map(|d| d.place(s));
     s.workspace.set(match place {
         Some(Place::Workspace { w }) => Some(w),
@@ -150,7 +156,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut ui = Ui::new(s, &kit, [w, h]);
     ui.moves = !s.settings.reduce_motion && !cx.is_reduced_motion() && cx.window_focused();
     let a = areas(s);
-    let mut root = el().key("root").w_full().h_full().fill(ui.t.stage).on_drop_files(|st: &mut AppState, files: &[std::path::PathBuf], _| {
+    let mut root = el().key("root").w_full().h_full().fill(ui.t.stage).on_magnify(|st: &mut AppState, ev: rune::MagnifyEvent, _| {
+        // Pinch anywhere outside the canvas zooms the whole interface,
+        // like a browser in desktop mode. The stage keeps its own pinch.
+        #[cfg(target_os = "android")]
+        {
+            let u = (st.ui_zoom_user.get() * (1.0 + ev.delta)).clamp(0.5, 3.0);
+            st.ui_zoom_user.set(u);
+            return true;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = ev;
+            false
+        }
+    }).on_drop_files(|st: &mut AppState, files: &[std::path::PathBuf], _| {
         crate::transfer::drop_files(st, files, crate::transfer::Target::Tabs);
     });
 

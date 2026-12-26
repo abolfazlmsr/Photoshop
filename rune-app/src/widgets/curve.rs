@@ -128,6 +128,7 @@ pub fn view(
         .radius(size::R_FIELD)
         .fill(t.control)
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| match d.phase {
             Phase::Down => {
                 st.commit_typing();

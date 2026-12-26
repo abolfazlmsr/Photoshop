@@ -253,7 +253,19 @@ pub fn ask(
 /// Streams a picked document into the app-private imports folder.
 fn import(handle: &FileHandle) -> Result<PathBuf, String> {
     let dir = staging_dir("imports").ok_or("the app folder is not available")?;
-    let path = dir.join(safe_name(handle.name(), None));
+    // Two picked files with the same name must not overwrite each other.
+    let name = safe_name(handle.name(), None);
+    let mut path = dir.join(&name);
+    if path.exists() {
+        let stem = Path::new(&name).file_stem().unwrap_or_default().to_string_lossy().to_string();
+        let ext = Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        for n in 2.. {
+            path = dir.join(format!("{stem} ({n}){ext}"));
+            if !path.exists() {
+                break;
+            }
+        }
+    }
     let mut from: Box<dyn Read + Send> = handle.reader().map_err(|e| e.to_string())?;
     let mut to = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     std::io::copy(&mut from, &mut to).map_err(|e| e.to_string())?;

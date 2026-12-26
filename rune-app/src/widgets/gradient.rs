@@ -63,6 +63,7 @@ pub fn view(ui: &Ui, key: &str, g: &Gradient, method: GradientMethod, w: f32, se
         .role("slider")
         .size(w, BAR_H + 20.0)
         .hit()
+        .touch_drags_at_once()
         .on_drag(move |st: &mut AppState, d: &mut Drag, _| match d.phase {
             Phase::Down => {
                 st.commit_typing();

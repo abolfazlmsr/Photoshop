@@ -24,10 +24,8 @@ env:
   RUNE_REF: 22b484a2f18bfcabee83166f44f3e084381db019
 
 jobs:
-  # BOTH variants are built on every update: Photoshop Mobile and
-  # Photoshop Mobile DD (Desktop Design). They are separate apps with
-  # different packages, so they install side by side and each one only
-  # ever updates itself.
+  # One app only: Photoshop Mobile (the desktop-design layout). The
+  # former drawer variant was removed at the owner's order.
   android:
     name: ${{ matrix.label }} APK arm64-v8a
     runs-on: ubuntu-latest
@@ -36,18 +34,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - variant: mobile
-            label: Photoshop Mobile
-            feature: variant-mobile
-            manifest: AndroidManifest-mobile.xml
-            package: dev.rattlecraft.photoshop.mobile
-            apk: Photoshop-Mobile.apk
           - variant: dd
-            label: Photoshop Mobile DD
+            label: Photoshop Mobile
             feature: variant-dd
-            manifest: AndroidManifest-dd.xml
+            manifest: AndroidManifest-android.xml
             package: dev.rattlecraft.photoshop.mobile.dd
-            apk: Photoshop-Mobile-DD.apk
+            apk: Photoshop-Mobile.apk
     steps:
       - uses: actions/checkout@v4
         with:
@@ -132,9 +124,9 @@ jobs:
           path: out/${{ matrix.apk }}
           if-no-files-found: error
 
-  # A version tag publishes BOTH APKs in one GitHub Release.
+  # A version tag publishes the APK in a GitHub Release.
   release:
-    name: GitHub Release (both APKs)
+    name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: android
     runs-on: ubuntu-latest
@@ -143,7 +135,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: Photoshop-Mobile*.apk
+          pattern: Photoshop-Mobile.apk
           merge-multiple: true
           path: apks
       - name: Publish release with both APKs
@@ -153,12 +145,11 @@ jobs:
           set -euo pipefail
           ls -lh apks/
           test -f apks/Photoshop-Mobile.apk
-          test -f apks/Photoshop-Mobile-DD.apk
-          gh release create "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk apks/Photoshop-Mobile-DD.apk \
+          gh release create "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Photoshop Mobile + Photoshop Mobile DD $GITHUB_REF_NAME" \
-            --notes "Two separate apps, install side by side: Photoshop Mobile (mobile-adjusted layout) and Photoshop Mobile DD (Desktop Design layout). Each updates only itself." \
-            || gh release upload "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk apks/Photoshop-Mobile-DD.apk --repo "$GITHUB_REPOSITORY" --clobber
+            --title "Photoshop Mobile $GITHUB_REF_NAME" \
+            --notes "Photoshop Mobile: the desktop-design layout on the phone (arm64-v8a, release build)." \
+            || gh release upload "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk --repo "$GITHUB_REPOSITORY" --clobber
 
   web:
     name: Web version (secondary)
