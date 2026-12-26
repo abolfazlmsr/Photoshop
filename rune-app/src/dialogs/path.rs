@@ -147,6 +147,13 @@ fn user_folder(kind: &str, usual: &str) -> Option<PathBuf> {
 /// The folder for a new file: the folder of the document, the folder from the settings, the pictures folder, or the home
 /// folder.
 pub fn default_folder(st: &AppState) -> PathBuf {
+    // On Android a typed folder is not a place the person can reach; the
+    // export staging folder is the default, and the save flows ask for the
+    // real place with the system picker.
+    #[cfg(target_os = "android")]
+    if let Some(dir) = crate::android_files::exports_dir() {
+        return dir;
+    }
     if crate::platform::IN_BROWSER {
         return PathBuf::from(rattlecraft_engine::studio5::memory_files::DOWNLOADS);
     }
@@ -166,7 +173,7 @@ pub(crate) fn start_folder(st: &AppState) -> Option<PathBuf> {
 }
 
 /// The title of a document as a file name without extension. Characters that a file system does not permit become `_`.
-pub(super) fn stem(title: &str) -> String {
+pub(crate) fn stem(title: &str) -> String {
     let base = match title.rsplit_once('.') {
         Some((s, e)) if !s.trim().is_empty() && (format_of(e).is_some() || e.len() <= 4 && e.chars().all(|c| c.is_ascii_alphanumeric())) => s,
         _ => title,
@@ -231,6 +238,9 @@ fn write(st: &mut AppState, path: &Path) -> Option<bool> {
     };
     if complete {
         st.remember(path);
+        // On Android the bridge reports the save once the bytes reach the
+        // chosen document; claiming it here would be premature.
+        #[cfg(not(target_os = "android"))]
         st.info(format!("Saved {name}"));
     } else {
         let rest = if st.session().doc.layers.len() > 1 { "The layers are" } else { "The complete document is" };
@@ -248,6 +258,10 @@ pub fn save(st: &mut AppState) {
 /// Saves the document and then calls `then`. `then` does not run if the person cancels or if the file is not complete.
 pub(super) fn save_then(st: &mut AppState, then: Option<After>) {
     let path = st.session().path.clone().filter(|p| format_of_path(p).is_some_and(|f| fits(st.session(), &f)));
+    // On Android an imported document sits on a staging path. Writing there
+    // would save where the person cannot see it, so ask for a place first.
+    #[cfg(target_os = "android")]
+    let path = path.filter(|p| !crate::android_files::needs_picker(p));
     match path {
         Some(p) => {
             if write(st, &p) == Some(true)
@@ -288,7 +302,13 @@ fn open_save(st: &mut AppState, then: Option<After>) {
                 return st.error("The document is not open any more, so it is not saved.");
             }
             // The dialog asked before it replaces a file. It did not ask for a name that gets an extension here.
-            let path = if format_of_path(&p).is_some() { p.clone() } else { PathBuf::from(format!("{}.{ext}", p.display())) };
+            // On Android `p` is the staging file registered for the chosen
+            // document; writing to a renamed path would never reach it.
+            let path = if cfg!(target_os = "android") || format_of_path(&p).is_some() {
+                p.clone()
+            } else {
+                PathBuf::from(format!("{}.{ext}", p.display()))
+            };
             if path != p && path.exists() {
                 return st.error(format!("{} exists already. Choose another name.", file_name(&path)));
             }
@@ -328,7 +348,7 @@ pub fn ask_new(st: &mut AppState, what: &str, name: &str, ext: &'static str, don
     let options =
         FileDialogOptions { title: format!("Export {what}"), directory: start_folder(st), file_name: Some(name.clone()), ..Default::default() };
     st.ask_system(FileKind::Save, options.filter(what, &[ext]), move |st, picked| match picked {
-        Picked::Path(p) if p.extension().is_some() => done(st, p),
+        Picked::Path(p) if p.extension().is_some() || cfg!(target_os = "android") => done(st, p),
         Picked::Path(p) => {
             // The dialog did not ask for a name that gets an extension here.
             let path = p.with_extension(ext);
@@ -880,7 +900,7 @@ pub(super) fn key_name(ev: &KeyEvent) -> String {
 }
 
 /// A number of bytes for a person.
-pub(super) fn bytes_label(n: usize) -> String {
+pub(crate) fn bytes_label(n: usize) -> String {
     match n {
         0..1000 => format!("{n} bytes"),
         1000..1_000_000 => format!("{:.0} KB", n as f64 / 1e3),

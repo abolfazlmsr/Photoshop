@@ -15,14 +15,20 @@ use rattlecraft_engine::session::StudioSession;
 use rattlecraft_engine::studio5::SaveRequest;
 use rattlecraft_engine::studio5::params::ParamKind;
 use rune::{Drag, El, ImageFilter, Phase, Pixels, SurfaceFit, TextEdit, Tx, WheelEvent, col, el, row, text};
+#[cfg(target_os = "android")]
+use rune::FileDialogOptions;
 use serde_json::{Map, Value, json};
 
 use super::path::{
-    Format, bytes_label, check_name, default_folder, edit_of, file_name, folder_field, folder_of, format_of, formats, stem, text_field,
+    Format, bytes_label, check_name, default_folder, edit_of, file_name, folder_of, format_of, formats, stem, text_field,
 };
+#[cfg(not(target_os = "android"))]
+use super::path::folder_field;
 use super::preferences::short_folder;
 use super::{Dialog, Place};
 use crate::app::AppState;
+#[cfg(target_os = "android")]
+use crate::app::{FileKind, Picked};
 use crate::commands;
 use crate::render;
 use crate::ui::kit::scroll;
@@ -255,6 +261,9 @@ impl Export {
     /// The files that the window writes: path and size in percent.
     fn files(&self) -> Result<Vec<(PathBuf, u32)>, String> {
         let folder = folder_of(&self.folder.text);
+        // On Android the person chooses the place in the system picker for
+        // each file; a typed folder path is not reachable there.
+        #[cfg(not(target_os = "android"))]
         if !crate::platform::is_dir(&folder) {
             return Err("This folder does not exist. Choose another folder.".into());
         }
@@ -568,13 +577,19 @@ impl Export {
                 c = c.child(self.size_row(ui, i, *s));
             }
         }
-        c.child(self.engine_options(ui))
+        let c = c
+            .child(self.engine_options(ui))
             .child(ui.gap(4.0))
             .child(ui.section("File"))
             .child(text_field(ui, "export-name", &self.name, "File name", SIDE, |st| edit_of(st, |d: &mut Export| &mut d.name)))
-            .child(ui.gap(4.0))
-            .child(folder_field(ui, "export-folder", &self.folder, "Folder", SIDE, |d: &mut Export| &mut d.folder))
-            .child(ui.gap(8.0))
+            .child(ui.gap(4.0));
+        // On Android there is no folder to type: Export opens the system
+        // picker and the person chooses where each file goes.
+        #[cfg(target_os = "android")]
+        let c = c.child(ui.paragraph("Export asks where to save each file on the phone.", SIDE));
+        #[cfg(not(target_os = "android"))]
+        let c = c.child(folder_field(ui, "export-folder", &self.folder, "Folder", SIDE, |d: &mut Export| &mut d.folder));
+        c.child(ui.gap(8.0))
     }
 
     /// Options that the engine describes for the command. The window shows an option only if the engine has it.
@@ -638,6 +653,34 @@ pub(super) fn spoken(key: &str) -> String {
     out
 }
 
+/// Android: asks for the place of each exported file, one after another,
+/// and writes the encoded bytes there through the staging bridge.
+#[cfg(target_os = "android")]
+fn export_android(st: &mut AppState, mut jobs: Vec<(String, Vec<u8>)>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let (name, data) = jobs.remove(0);
+    let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    let mut options = FileDialogOptions { title: "Export".into(), file_name: Some(name.clone()), ..Default::default() };
+    if !ext.is_empty() {
+        options = options.filter(ext.to_uppercase(), &[ext.as_str()]);
+    }
+    st.ask_system(FileKind::Save, options, move |st, picked| match picked {
+        Picked::Path(path) => {
+            match st.session().io.write(&path, &data) {
+                Ok(_) => {}
+                Err(e) => st.error(format!("{name} is not written. {e}")),
+            }
+            // The bridge copies the staging file to the chosen document and
+            // reports the save; then the next size asks for its place.
+            export_android(st, jobs);
+        }
+        Picked::Cancelled => st.info(format!("Export of {name} cancelled.")),
+        Picked::NoDialog => st.error(format!("{name} is not saved: no save picker on this system.")),
+    });
+}
+
 impl Dialog for Export {
     fn title(&self, _st: &AppState) -> String {
         "Export".into()
@@ -660,6 +703,11 @@ impl Dialog for Export {
             ([one], _) => format!("{} exists already. Replace it?", measure::fit_middle(&file_name(one), 300.0, 12.0, 500.0)),
             ([_, ..], _) => format!("{} files exist already. Replace them?", self.asked.len()),
             (_, Ok(files)) => {
+                #[cfg(target_os = "android")]
+                {
+                    let what = if let [(one, _)] = files.as_slice() { file_name(one) } else { format!("{} files", files.len()) };
+                    return Some(ui.hint(measure::fit_middle(&format!("{what} — you choose the place"), W - 220.0, 11.0, 450.0)));
+                }
                 let folder = short_folder(&folder_of(&self.folder.text));
                 let what = if let [(one, _)] = files.as_slice() { file_name(one) } else { format!("{} files", files.len()) };
                 return Some(ui.hint(measure::fit_middle(&format!("{what} in {folder}"), W - 220.0, 11.0, 450.0)));
@@ -685,6 +733,32 @@ impl Dialog for Export {
     }
 
     fn confirm(&mut self, st: &mut AppState) -> bool {
+        // On Android each exported file goes through the system picker, so
+        // it really lands where the person chose (Downloads, a folder, …)
+        // in every format. Writing to a typed folder path would put it in
+        // the app-private folder where nobody can find it.
+        #[cfg(target_os = "android")]
+        {
+            let files = match self.files() {
+                Ok(f) => f,
+                Err(e) => {
+                    st.error(e);
+                    return false;
+                }
+            };
+            let mut jobs: Vec<(String, Vec<u8>)> = Vec::new();
+            for (path, percent) in &files {
+                match self.encode(st.session(), *percent) {
+                    Ok(data) => jobs.push((file_name(path), data)),
+                    Err(e) => {
+                        st.error(format!("{} is not written. {e}", file_name(path)));
+                        return false;
+                    }
+                }
+            }
+            export_android(st, jobs);
+            return true;
+        }
         let files = match self.files() {
             Ok(f) => f,
             Err(e) => {

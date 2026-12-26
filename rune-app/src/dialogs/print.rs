@@ -604,6 +604,31 @@ impl Dialog for Print {
     }
 
     fn confirm(&mut self, st: &mut AppState) -> bool {
+        // On Android "Save PDF" asks where the PDF goes with the system
+        // picker; a typed folder is not reachable on the phone.
+        #[cfg(target_os = "android")]
+        if self.target == 0 {
+            let mut p = self.params();
+            if spec(self.id(), "destination").is_some() {
+                p.insert("destination".into(), json!("pdf"));
+            }
+            let id = self.id().to_string();
+            let name = format!("{}.pdf", super::path::stem(&st.session().title));
+            let options = rune::FileDialogOptions { title: "Save PDF".into(), file_name: Some(name), ..Default::default() }
+                .filter("PDF", &["pdf"]);
+            st.ask_system(crate::app::FileKind::Save, options, move |st, picked| match picked {
+                crate::app::Picked::Path(path) => {
+                    p.insert("path".into(), json!(path.display().to_string()));
+                    match st.session_mut().dispatch(&id, &Value::Object(p)) {
+                        Ok(_) => {}
+                        Err(e) => st.error(e),
+                    }
+                }
+                crate::app::Picked::Cancelled => st.info("Cancelled. Nothing was saved."),
+                crate::app::Picked::NoDialog => st.error("Nothing was saved: no save picker on this system."),
+            });
+            return true;
+        }
         let mut p = self.params();
         let printer = self.target.checked_sub(1).and_then(|i| self.printers.get(i)).cloned();
         let done = match &printer {

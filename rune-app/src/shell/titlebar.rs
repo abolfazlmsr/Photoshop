@@ -60,10 +60,14 @@ pub fn view(ui: &Ui, r: Rect) -> El {
     if s.home {
         left = left.child(el());
     }
+    // On a phone-width window the search field becomes an icon button and
+    // the layouts button hides, so menus and Export never overlap or clip.
+    let compact = r.w < 1050.0;
     let search = row()
         .key("search")
         .role("button")
-        .w(SEARCH_W)
+        .help("Search commands")
+        .w(if compact { 32.0 } else { SEARCH_W })
         .h(size::BUTTON_H)
         .px(10.0)
         .gap(8.0)
@@ -76,8 +80,12 @@ pub fn view(ui: &Ui, r: Rect) -> El {
         .on_press(|st: &mut AppState| {
             st.cmd("edit.search");
         })
-        .child(row().gap(8.0).items_center().child(ui.icon(&icons::SEARCH, 14.0, t.text3)).child(ui.text("Search commands", TY, t.text3)))
-        .child(ui.text(keymap::shortcut("edit.search").unwrap_or_default(), TY_SMALL, t.text3));
+        .child(if compact {
+            row().gap(8.0).items_center().child(ui.icon(&icons::SEARCH, 14.0, t.text3))
+        } else {
+            row().gap(8.0).items_center().child(ui.icon(&icons::SEARCH, 14.0, t.text3)).child(ui.text("Search commands", TY, t.text3))
+        })
+        .child(if compact { el() } else { ui.text(keymap::shortcut("edit.search").unwrap_or_default(), TY_SMALL, t.text3) });
     let step = |key: &str, ic, name: &str, id: &'static str| {
         let on = commands::enabled(s, id);
         let help = keymap::shortcut(id).map_or(name.to_string(), |k| format!("{name} ({k})"));
@@ -103,7 +111,7 @@ pub fn view(ui: &Ui, r: Rect) -> El {
         right = right.child(step("undo", &icons::UNDO, "Undo", "edit.undo")).child(step("redo", &icons::REDO, "Redo", "edit.redo"));
     }
     right = right.child(search);
-    if !s.home {
+    if !s.home && r.w >= 860.0 {
         right = right.child(layouts(ui, r));
     }
     right = right.child(export);

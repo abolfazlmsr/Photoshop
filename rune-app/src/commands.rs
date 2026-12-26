@@ -12,6 +12,8 @@ use rune::Icon;
 use serde_json::{Value, json};
 
 use crate::app::AppState;
+#[cfg(target_os = "android")]
+use crate::app::{FileKind, Picked};
 use crate::dialogs;
 use crate::geometry::Fit;
 use crate::panels::{Lower, Panel};
@@ -234,6 +236,31 @@ pub fn run(st: &mut AppState, id: &str, params: Value) -> bool {
     execute(st, id, &params)
 }
 
+/// On Android: the output-file parameter of a command that still needs a
+/// place chosen by the person, with its first extension. Folder parameters
+/// (no extensions) and paths already registered with a chosen document are
+/// left alone.
+#[cfg(target_os = "android")]
+fn android_output_file(id: &str, given: &Value) -> Option<(String, String)> {
+    use rattlecraft_engine::studio5::params::ParamKind;
+    // Save itself has its own flow with the picker.
+    if matches!(id, "file.save" | "file.saveAs") {
+        return None;
+    }
+    for spec in params(id) {
+        let ParamKind::File { save: true, extensions } = spec.kind else { continue };
+        if extensions.is_empty() {
+            continue;
+        }
+        let current = given.get(spec.key).and_then(Value::as_str).unwrap_or("");
+        if !current.is_empty() && crate::android_files::is_registered(std::path::Path::new(current)) {
+            continue;
+        }
+        return Some((spec.key.to_string(), extensions[0].to_string()));
+    }
+    None
+}
+
 /// The parameter with a list of layers of a command. None: the command has no list.
 fn layers_key(id: &str) -> Option<&'static str> {
     const LISTS: &[&str] = &[
@@ -275,6 +302,36 @@ fn with_chosen_layers(st: &AppState, id: &str, params: &Value) -> Value {
 
 /// Sends a command to the engine, and shows its window or its message.
 pub fn execute(st: &mut AppState, id: &str, params: &Value) -> bool {
+    // On Android a command that writes a file must ask where it goes with
+    // the system picker first. A typed or default path would land in the
+    // app-private folder, where the person cannot find the file. This one
+    // gate covers every export format and every file-writing command.
+    #[cfg(target_os = "android")]
+    if let Some((key, ext)) = android_output_file(id, params) {
+        let id = id.to_string();
+        let mut params = params.clone();
+        let typed = params.get(&key).and_then(Value::as_str).unwrap_or("");
+        let name = std::path::Path::new(typed)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| n.contains('.'))
+            .unwrap_or_else(|| format!("{}.{ext}", crate::dialogs::path::stem(&st.session().title)));
+        let mut options = rune::FileDialogOptions { title: "Save".into(), file_name: Some(name), ..Default::default() };
+        if !ext.is_empty() {
+            options = options.filter(ext.to_uppercase(), &[ext.as_str()]);
+        }
+        st.ask_system(FileKind::Save, options, move |st, picked| match picked {
+            Picked::Path(path) => {
+                if let Some(o) = params.as_object_mut() {
+                    o.insert(key, json!(path.display().to_string()));
+                }
+                execute(st, &id, &params);
+            }
+            Picked::Cancelled => st.info("Cancelled. Nothing was saved."),
+            Picked::NoDialog => st.error("Nothing was saved: no save picker on this system."),
+        });
+        return true;
+    }
     let steps = st.session().past.len();
     let params = with_chosen_layers(st, id, params);
     let Some(result) = st.apply(id, &params) else { return false };
@@ -292,7 +349,12 @@ pub fn execute(st: &mut AppState, id: &str, params: &Value) -> bool {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
         st.info(result.get("message").and_then(Value::as_str).unwrap_or("The command had nothing to change.").to_string());
     } else if let Some(path) = result.get("path").and_then(Value::as_str) {
+        // On Android the bridge reports the save with the real file name
+        // once the bytes reach the chosen document.
+        #[cfg(not(target_os = "android"))]
         st.info(format!("Saved {path}"));
+        #[cfg(target_os = "android")]
+        let _ = path;
     }
     // A command that changes the canvas size shows the complete picture again.
     if st.session().past.len() != steps && matches!(id, "image.crop" | "image.trim") {
@@ -344,6 +406,7 @@ impl AppState {
             self.timeline_open = true;
         } else {
             self.panel = Some(p);
+            self.dock_open = true;
         }
     }
 
@@ -353,6 +416,15 @@ impl AppState {
         self.controls.open_select = None;
         if p == Panel::Timeline {
             self.timeline_open ^= true;
+        } else if crate::variant::MOBILE {
+            // The dock is a drawer: tapping the open panel's rail icon
+            // closes the drawer and gives the width back to the canvas.
+            if self.dock_open && self.panel == Some(p) {
+                self.dock_open = false;
+            } else {
+                self.panel = Some(p);
+                self.dock_open = true;
+            }
         } else {
             self.panel = (self.panel != Some(p)).then_some(p);
         }
@@ -362,6 +434,14 @@ impl AppState {
         self.commit_typing();
         self.controls.open_select = None;
         self.lower = l;
+        self.dock_open = true;
+    }
+
+    /// Mobile variant: opens or closes the dock drawer (layers etc.).
+    pub fn toggle_dock(&mut self) {
+        self.commit_typing();
+        self.controls.open_select = None;
+        self.dock_open ^= true;
     }
 
     /// In quick mask mode the brush paints the selection. A red layer shows what is not selected.

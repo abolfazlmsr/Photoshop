@@ -102,7 +102,11 @@ impl Default for DocView {
 }
 
 /// Free space around the picture in the fit modes: left and right, top, bottom. The task bar needs the bottom space.
-const FIT_MARGIN: [f32; 3] = [40.0, 36.0, 84.0];
+/// On the phone variants the stage is narrow, so the margins shrink and the
+/// picture opens as large as the stage allows instead of a tiny thumbnail.
+fn fit_margin() -> [f32; 3] {
+    if crate::variant::ANDROID_VARIANT { [14.0, 14.0, 56.0] } else { [40.0, 36.0, 84.0] }
+}
 
 impl DocView {
     /// Recalculates zoom and center in the fit modes. The caller does this before it draws and before it uses a position.
@@ -113,11 +117,12 @@ impl DocView {
         let (dw, dh) = (doc[0].max(1) as f32, doc[1].max(1) as f32);
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let (bw, bh) = (dw * cos.abs() + dh * sin.abs(), dw * sin.abs() + dh * cos.abs());
-        let room = [(stage[0] - 2.0 * FIT_MARGIN[0]).max(16.0), (stage[1] - FIT_MARGIN[1] - FIT_MARGIN[2]).max(16.0)];
+        let margin = fit_margin();
+        let room = [(stage[0] - 2.0 * margin[0]).max(16.0), (stage[1] - margin[1] - margin[2]).max(16.0)];
         let limit = if self.fit == Fit::Open { 1.0 } else { MAX_ZOOM };
         self.zoom = (room[0] / bw).min(room[1] / bh).clamp(MIN_ZOOM, limit);
         // The picture is a little above the center, because the task bar is at the bottom.
-        let up = ((FIT_MARGIN[2] - FIT_MARGIN[1]) * 0.5).min((stage[1] - bh * self.zoom).max(0.0) * 0.5);
+        let up = ((margin[2] - margin[1]) * 0.5).min((stage[1] - bh * self.zoom).max(0.0) * 0.5);
         let shift = self.unrotate([0.0, up / self.zoom]);
         self.center = [dw * 0.5 + shift[0], dh * 0.5 + shift[1]];
     }

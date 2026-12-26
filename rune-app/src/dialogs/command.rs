@@ -253,6 +253,16 @@ impl Dialog for Command {
 
     fn confirm(&mut self, st: &mut AppState) -> bool {
         let given = self.values.borrow().params();
+        // On Android a command that writes a file goes through the system
+        // picker (commands::execute gate), so the file lands where the
+        // person chose instead of an invisible app-private path. This
+        // covers quick export and every file.export.* format.
+        #[cfg(target_os = "android")]
+        if self.specs.iter().any(|s| matches!(s.kind, ParamKind::File { save: true, extensions } if !extensions.is_empty())) {
+            st.preview_cancel();
+            crate::commands::execute(st, self.id, &given);
+            return true;
+        }
         match st.preview_commit(self.id, &given) {
             Ok(result) => {
                 let mut keep = given;
@@ -284,7 +294,10 @@ fn report(st: &mut AppState, id: &str, result: &Value) {
     if result.get("ok") == Some(&json!(false)) {
         st.info(result.get("message").and_then(Value::as_str).unwrap_or("The command had nothing to change.").to_string());
     } else if let Some(path) = result.get("path").and_then(Value::as_str) {
+        #[cfg(not(target_os = "android"))]
         st.info(format!("Saved {path}"));
+        #[cfg(target_os = "android")]
+        let _ = path;
     }
     if id.starts_with("image.") && result.get("width").is_some() {
         st.tab_mut().view.fit = Fit::Open;

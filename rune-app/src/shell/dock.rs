@@ -7,7 +7,7 @@ use crate::app::AppState;
 use crate::geometry::Rect;
 use crate::panels::{Lower, Panel};
 use crate::ui::tokens::*;
-use crate::ui::{Look, Ui};
+use crate::ui::{Look, Ui, icons};
 
 /// The height of the upper panel with its header.
 pub fn upper_height(h: f32) -> f32 {
@@ -63,6 +63,13 @@ pub fn rail(ui: &Ui, r: Rect) -> El {
             c.child(ui.icon_btn(format!("rail-{}", p.name()), p.icon(), p.name(), Look::on(on)).on_press(move |st: &mut AppState| st.toggle_panel(p)))
         })
     };
+    let mut top_group = col().w(r.w - 1.0).gap(4.0).items_center();
+    if crate::variant::MOBILE {
+        // The layers drawer: closed by default so the canvas is large.
+        top_group = top_group.child(
+            ui.icon_btn("rail-layers", &icons::LAYERS, "Layers", Look::on(s.dock_open)).on_press(|st: &mut AppState| st.toggle_dock()),
+        );
+    }
     col()
         .w(r.w)
         .h(r.h)
@@ -71,7 +78,7 @@ pub fn rail(ui: &Ui, r: Rect) -> El {
         .fill(t.chrome)
         .border_sides([0.0, 0.0, 0.0, 1.0], t.line)
         .hit()
-        .child(group(false))
+        .child(top_group.child(group(false)))
         .child(group(true))
 }
 

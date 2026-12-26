@@ -21,7 +21,7 @@ pub struct Bar<'u, 'a> {
     height: f32,
     end: f32,
     out: El,
-    rest: Vec<El>,
+    rest: Vec<(f32, El)>,
 }
 
 impl<'u, 'a> Bar<'u, 'a> {
@@ -47,7 +47,7 @@ impl<'u, 'a> Bar<'u, 'a> {
     pub fn item(mut self, w: f32, e: El) -> Self {
         // The button for the rest needs its own space.
         if !self.rest.is_empty() || self.x + w > self.end - 40.0 {
-            self.rest.push(e);
+            self.rest.push((w, e));
             return self;
         }
         self.x += w + GAP;
@@ -164,9 +164,14 @@ impl<'u, 'a> Bar<'u, 'a> {
         let rest = std::mem::take(&mut self.rest);
         if open {
             let h = rest.len() as f32 * 34.0 + 8.0;
-            let list = rest.into_iter().fold(col().w(250.0).gap(6.0), |c, e| c.child(row().h(28.0).items_center().child(e)));
+            // Wide controls (for example the transform mode switch) get a
+            // popover as wide as they are, clamped to the window.
+            let widest = rest.iter().map(|(w, _)| *w).fold(250.0f32, f32::max);
+            let pw = (widest + 12.0).min(self.ui.win[0] - 24.0).max(120.0);
+            let list = rest.into_iter().fold(col().w(pw - 12.0).gap(6.0), |c, (_, e)| c.child(row().h(28.0).items_center().child(e)));
+            let x = (self.end - pw).clamp(12.0, (self.ui.win[0] - pw - 12.0).max(12.0));
             self.ui
-                .popover("bar-rest", [self.end - 262.0, self.top + self.height - 2.0], [262.0, h + 10.0], list, |st| st.controls.open_select = None);
+                .popover("bar-rest", [x, self.top + self.height - 2.0], [pw, h + 10.0], list, |st| st.controls.open_select = None);
         }
         let more = self.ui.icon_btn(MORE, &icons::MORE, "More options", Look::on(open)).on_press(move |st: &mut AppState| {
             st.controls.open_select = (!open).then(|| MORE.to_string());

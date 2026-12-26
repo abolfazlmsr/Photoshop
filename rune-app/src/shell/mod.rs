@@ -47,42 +47,65 @@ pub struct Areas {
 }
 
 pub fn areas(s: &AppState) -> Areas {
-    let [w, h] = s.win.get();
+    let [win_w, win_h] = s.win.get();
+    // On a phone the bars must stay clear of the status bar, the display
+    // cutout and the navigation buttons; the insets are zero on the desktop.
+    let [in_t, in_r, in_b, in_l] = s.insets.get();
+    let (x0, y0) = (in_l.max(0.0), in_t.max(0.0));
+    let w = (win_w - in_l.max(0.0) - in_r.max(0.0)).max(1.0);
+    let h = (win_h - in_t.max(0.0) - in_b.max(0.0)).max(1.0);
     let mut a = Areas::default();
     if s.view.clean && !s.home {
-        a.stage = Rect::new(0.0, 0.0, w, h);
+        a.stage = Rect::new(x0, y0, w, h);
         return a;
     }
-    a.title = Rect::new(0.0, 0.0, w, size::TITLE_H);
+    a.title = Rect::new(x0, y0, w, size::TITLE_H);
     if s.home {
-        a.stage = Rect::new(0.0, size::TITLE_H, w, h - size::TITLE_H);
+        a.stage = Rect::new(x0, y0 + size::TITLE_H, w, (h - size::TITLE_H).max(1.0));
         return a;
     }
-    a.options = Rect::new(0.0, size::TITLE_H, w, size::OPTIONS_H);
-    let top = size::TITLE_H + size::OPTIONS_H;
-    a.status = Rect::new(0.0, h - size::STATUS_H, w, size::STATUS_H);
-    let main_h = h - top - size::STATUS_H;
-    a.tools = Rect::new(0.0, top, size::TOOLS_W, main_h);
+    a.options = Rect::new(x0, y0 + size::TITLE_H, w, size::OPTIONS_H);
+    let top = y0 + size::TITLE_H + size::OPTIONS_H;
+    a.status = Rect::new(x0, y0 + h - size::STATUS_H, w, size::STATUS_H);
+    let main_h = (h - size::TITLE_H - size::OPTIONS_H - size::STATUS_H).max(1.0);
+    // The phone variants keep the side areas narrower so the canvas stays
+    // the large, central area instead of a thumbnail between panels.
+    let tools_w = if crate::variant::MOBILE { 40.0 } else { size::TOOLS_W };
+    let rail_w = if crate::variant::MOBILE { 36.0 } else { size::RAIL_W };
+    // Panel content has a fixed width, so the dock never shrinks below it.
+    let dock_w = if crate::variant::MOBILE { size::DOCK_W } else { size::DOCK_W.min((w * 0.42).max(size::DOCK_W)) };
+    a.tools = Rect::new(x0, top, tools_w, main_h);
     let side = match s.workspace.get() {
         Some(side) => {
-            a.dock = Rect::new(w - side, top, side, main_h);
+            // A workspace dialog never takes the whole screen: the canvas
+            // keeps a usable strip beside it.
+            let side = side.min((w - tools_w - 160.0).max(240.0));
+            a.dock = Rect::new(x0 + w - side, top, side, main_h);
             side
         }
         None => {
-            a.rail = Rect::new(w - size::RAIL_W, top, size::RAIL_W, main_h);
-            a.dock = Rect::new(a.rail.x - size::DOCK_W, top, size::DOCK_W, main_h);
+            a.rail = Rect::new(x0 + w - rail_w, top, rail_w, main_h);
+            // Mobile: the dock is a drawer over the canvas, closed by
+            // default. The canvas keeps the full width between the tools
+            // and the icon rail instead of shrinking beside open panels.
+            let drawer = crate::variant::MOBILE;
+            a.dock = if drawer && !s.dock_open {
+                Rect::new(a.rail.x, top, 0.0, main_h)
+            } else {
+                Rect::new(a.rail.x - dock_w, top, dock_w, main_h)
+            };
             let upper = if s.panel.is_some() { dock::upper_height(main_h) + 1.0 } else { 0.0 };
-            a.lower = Rect::new(a.dock.x + 1.0, top + upper + size::HEADER_H, size::DOCK_W - 1.0, main_h - upper - size::HEADER_H);
-            size::RAIL_W + size::DOCK_W
+            a.lower = Rect::new(a.dock.x + 1.0, top + upper + size::HEADER_H, (dock_w - 1.0).max(0.0), (main_h - upper - size::HEADER_H).max(1.0));
+            if drawer { rail_w } else { rail_w + dock_w }
         }
     };
-    let center = w - size::TOOLS_W - side;
-    a.tabs = Rect::new(size::TOOLS_W, top, center, size::TABS_H);
-    let below = if s.timeline_open { TIMELINE_H } else { 0.0 };
-    a.timeline = Rect::new(size::TOOLS_W, a.status.y - below, center, below);
+    let center = (w - tools_w - side).max(1.0);
+    a.tabs = Rect::new(x0 + tools_w, top, center, size::TABS_H);
+    let below = if s.timeline_open { TIMELINE_H.min(main_h * 0.45) } else { 0.0 };
+    a.timeline = Rect::new(x0 + tools_w, a.status.y - below, center, below);
     let ruler = if s.view.rulers { size::RULER } else { 0.0 };
     let stage_y = a.tabs.bottom() + ruler;
-    a.stage = Rect::new(size::TOOLS_W + ruler, stage_y, (center - ruler).max(1.0), (a.timeline.y - stage_y).max(1.0));
+    a.stage = Rect::new(x0 + tools_w + ruler, stage_y, (center - ruler).max(1.0), (a.timeline.y - stage_y).max(1.0));
     a
 }
 
@@ -96,8 +119,24 @@ pub fn at(r: Rect, e: El) -> El {
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // The Android variants scale the whole desktop layout to the phone
+    // (like a browser in desktop mode), so panels and dialogs designed for
+    // a wide window fit the screen instead of overflowing it. The window
+    // size is reported in the zoomed layout points, so the physical size
+    // is the reported size times the zoom of the previous frame.
+    #[cfg(target_os = "android")]
+    {
+        let (rw, rh) = cx.window_size();
+        let prev = s.ui_zoom.get();
+        let (pw, ph) = (rw * prev, rh * prev);
+        let k = crate::variant::ui_zoom(pw, ph);
+        cx.zoom(k);
+        s.ui_zoom.set(k);
+    }
     let (w, h) = cx.window_size();
     s.win.set([w, h]);
+    s.insets.set(cx.safe_area());
+    s.keyboard.set(cx.keyboard_inset());
     let place = s.dialog.as_ref().map(|d| d.place(s));
     s.workspace.set(match place {
         Some(Place::Workspace { w }) => Some(w),
@@ -127,7 +166,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             }
             root = root.child(match place {
                 Some(Place::Workspace { .. }) => frame::workspace(&ui, a.dock),
-                _ => at(a.dock, dock::view(&ui, a.dock)),
+                _ if a.dock.w > 0.0 => at(a.dock, dock::view(&ui, a.dock)),
+                _ => el(),
             });
             if a.rail.w > 0.0 {
                 root = root.child(at(a.rail, dock::rail(&ui, a.rail)));

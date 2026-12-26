@@ -6,7 +6,6 @@ use super::Areas;
 use crate::app::AppState;
 use crate::dialogs::{Dialog, Place};
 use crate::geometry::Rect;
-use crate::ui::kit::scroll;
 use crate::ui::tokens::*;
 use crate::ui::{Bar, Button, Look, Ui, icons, motion};
 
@@ -70,7 +69,7 @@ fn window(ui: &Ui, r: Rect, content: El) -> El {
 }
 
 fn framed(ui: &Ui, d: &dyn Dialog, w: f32, h: f32) -> El {
-    let content = col().key("dialog-body").w(w + 2.0 * PAD).h(h).px(PAD).scroll(scroll()).child(d.view(ui));
+    let content = col().key("dialog-body").w(w + 2.0 * PAD).h(h).px(PAD).scroll_xy().child(d.view(ui));
     col().w(w + 2.0 * PAD).child(head(ui, d, w + 2.0 * PAD)).child(content).child(ui.gap(12.0)).child(foot(ui, d, w + 2.0 * PAD))
 }
 
@@ -78,20 +77,29 @@ fn framed(ui: &Ui, d: &dyn Dialog, w: f32, h: f32) -> El {
 pub fn view(ui: &Ui, a: &Areas) -> Option<El> {
     let d = ui.s.dialog.as_deref()?;
     let [win_w, win_h] = ui.win;
+    // The on-screen keyboard covers the bottom of the window; dialogs fit
+    // in the room above it so their buttons stay reachable.
+    let room_h = (win_h - ui.s.keyboard.get()).max(200.0);
     let outer = |w: f32, h: f32| (w + 2.0 * PAD, h + HEAD + 12.0 + FOOT);
     // A dialog that is higher than the window gets a scroll area.
     let fit = |h: f32, room: f32| h.min(room - HEAD - 12.0 - FOOT).max(80.0);
     let scrim = || el().key("dialog-scrim").absolute(0.0, 0.0).size(win_w, win_h).fill(ui.t.scrim).cursor(Cursor::Default).hit();
+    // A dialog never opens wider or taller than the window, and never
+    // partly off-screen: on a phone the desktop dialog sizes are clamped
+    // to the screen and the body scrolls.
+    let clamp_w = |w: f32| w.min((win_w - 24.0 - 2.0 * PAD).max(200.0));
     match d.place(ui.s) {
         Place::Modal { w, h } => {
-            let h = fit(h, win_h - 32.0);
+            let w = clamp_w(w);
+            let h = fit(h, room_h - 32.0);
             let (fw, fh) = outer(w, h);
-            let r = Rect::new((win_w - fw) * 0.5, ((win_h - fh) * 0.45).max(16.0), fw, fh);
+            let r = Rect::new(((win_w - fw) * 0.5).max(12.0), ((room_h - fh) * 0.45).clamp(12.0, (room_h - fh - 12.0).max(12.0)), fw, fh);
             // A press beside a window with settings must not lose them, so the layer only takes the press.
             Some(motion::layer(scrim().on_press(|_: &mut AppState| {})).child(motion::surface(window(ui, r, framed(ui, d, w, h)))))
         }
         Place::Plain { w, h } => {
-            let r = Rect::new((win_w - w) * 0.5, (win_h * 0.14).max(24.0), w, h.min(win_h * 0.8));
+            let w = w.min((win_w - 24.0).max(200.0));
+            let r = Rect::new(((win_w - w) * 0.5).max(12.0), (room_h * 0.14).clamp(12.0, (room_h * 0.2).max(12.0)), w, h.min(room_h * 0.8));
             let layer = scrim().on_press(|st: &mut AppState| {
                 st.cancel_dialog();
             });
@@ -101,9 +109,12 @@ pub fn view(ui: &Ui, a: &Areas) -> Option<El> {
             Some(if still { motion::still(layer).child(motion::still(front)) } else { motion::layer(layer).child(motion::surface(front)) })
         }
         Place::Inspector { w, h } => {
-            let h = fit(h, a.stage.h - 24.0);
+            let w = clamp_w(w);
+            let h = fit(h, (room_h - 32.0).max(160.0));
             let (fw, fh) = outer(w, h);
-            Some(motion::surface(window(ui, Rect::new(a.stage.right() - fw - 12.0, a.stage.y + 12.0, fw, fh), framed(ui, d, w, h))))
+            let x = (a.stage.right() - fw - 12.0).clamp(12.0, (win_w - fw - 12.0).max(12.0));
+            let y = (a.stage.y + 12.0).clamp(12.0, (room_h - fh - 12.0).max(12.0));
+            Some(motion::surface(window(ui, Rect::new(x, y, fw, fh), framed(ui, d, w, h))))
         }
         Place::Workspace { .. } | Place::Bar => None,
     }
@@ -112,7 +123,7 @@ pub fn view(ui: &Ui, a: &Areas) -> Option<El> {
 /// A dialog that replaces the dock.
 pub fn workspace(ui: &Ui, r: Rect) -> El {
     let Some(d) = ui.s.dialog.as_deref() else { return el() };
-    let body = col().key("dialog-body").w(r.w - 1.0).h(r.h - HEAD - FOOT).px(PAD).scroll(scroll()).child(d.view(ui));
+    let body = col().key("dialog-body").w(r.w - 1.0).h(r.h - HEAD - FOOT).px(PAD).scroll_xy().child(d.view(ui));
     super::at(
         r,
         col()

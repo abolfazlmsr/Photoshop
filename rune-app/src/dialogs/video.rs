@@ -364,6 +364,33 @@ impl Dialog for Video {
             self.replace = Some(old);
             return false;
         }
+        // On Android a single-file export asks where it goes with the
+        // system picker; the job writes the staging file and the bridge
+        // copies it to the chosen document when it appears.
+        #[cfg(target_os = "android")]
+        if self.format != Format::Sequence {
+            let format = self.format;
+            let mut params = self.params(&path);
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let ext = format.extension().to_string();
+            let options = rune::FileDialogOptions { title: "Export".into(), file_name: Some(name), ..Default::default() }
+                .filter(ext.to_uppercase(), &[ext.as_str()]);
+            st.ask_system(crate::app::FileKind::Save, options, move |st, picked| match picked {
+                crate::app::Picked::Path(dest) => {
+                    params["path"] = json!(dest.display().to_string());
+                    match jobs::copy(st.session()) {
+                        Ok(session) => {
+                            let label = format!("Export {}", dest.file_name().unwrap_or_default().to_string_lossy());
+                            jobs::start(st, label, move |p| export(session, format, params, p));
+                        }
+                        Err(e) => st.error(e),
+                    }
+                }
+                crate::app::Picked::Cancelled => st.info("Cancelled. Nothing was saved."),
+                crate::app::Picked::NoDialog => st.error("Nothing was saved: no save picker on this system."),
+            });
+            return true;
+        }
         let session = match jobs::copy(st.session()) {
             Ok(s) => s,
             Err(e) => {

@@ -28,6 +28,7 @@ mod scenes;
 mod shell;
 mod tools;
 mod transfer;
+mod variant;
 mod ui;
 mod widgets;
 
@@ -57,7 +58,7 @@ fn open_files(s: &mut AppState, files: &[std::path::PathBuf], _: &mut rune::Tx) 
 /// calls it when the page is ready.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
-    rune::set_app_id("dev.rattlecraft.studio");
+    rune::set_app_id(variant::APP_ID);
     platform::prepare();
     // The same desktop workspace on every platform. Android gives the app the whole
     // screen, so only the window floor differs there: a phone is smaller than the
@@ -71,7 +72,7 @@ pub fn start() {
         on_key: Some(keymap::on_key),
         poll: Some(AppState::poll),
         scenes: scenes::all(),
-        ..AppSpec::new("RattleCraft", size, init, shell::view)
+        ..AppSpec::new(variant::APP_NAME, size, init, shell::view)
     };
     let app = App::new(spec).color_scheme(ColorScheme::Dark).on_quit_request(dialogs::close::on_quit_request).on_open_files(open_files);
     // Without a window, `rattlecraft-cli control` does the same work.

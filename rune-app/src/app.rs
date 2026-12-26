@@ -142,11 +142,25 @@ pub struct AppState {
     /// Width of the workspace that replaces the dock. The view function sets it.
     pub workspace: Cell<Option<f32>>,
 
+    /// Safe-area insets `[top, right, bottom, left]` in layout points, from
+    /// the last view. On a phone these keep the bars clear of the status
+    /// bar, the display cutout and the navigation buttons.
+    pub insets: Cell<[f32; 4]>,
+
+    /// The UI zoom of the last view (Android variants scale the desktop
+    /// layout to the phone; see `crate::variant`). `1.0` elsewhere.
+    pub ui_zoom: Cell<f32>,
+    /// Height of the on-screen keyboard in layout points (0 when hidden).
+    pub keyboard: Cell<f32>,
+
     pub controls: ControlState,
     pub tools: ToolState,
     pub menu: MenuState,
     /// The panel in the upper part of the dock. None gives the space to the layers.
     pub panel: Option<Panel>,
+    /// Mobile variant: the dock is a drawer over the canvas, closed by
+    /// default so the picture gets the whole width; the rail opens it.
+    pub dock_open: bool,
     pub lower: Lower,
     pub timeline_open: bool,
     pub panels: PanelStates,
@@ -212,11 +226,15 @@ impl AppState {
             view: ViewOptions::default(),
             win: Cell::new([1440.0, 900.0]),
             workspace: Cell::new(None),
+            insets: Cell::new([0.0; 4]),
+            ui_zoom: Cell::new(1.0),
+            keyboard: Cell::new(0.0),
             controls: ControlState::default(),
             tools: ToolState::default(),
             menu: MenuState::default(),
-            panel: Some(Panel::Properties),
+            panel: if crate::variant::MOBILE { None } else { Some(Panel::Properties) },
             lower: Lower::Layers,
+            dock_open: !crate::variant::MOBILE,
             timeline_open: false,
             panels: PanelStates::default(),
             dialog: None,
@@ -646,7 +664,13 @@ impl AppState {
         let mut changed = crate::jobs::poll(self, tx);
         // Later saves of an exported staging file go to the chosen document.
         #[cfg(target_os = "android")]
-        crate::android_files::sync_exports();
+        {
+            crate::android_files::sync_exports();
+            for e in crate::android_files::take_errors() {
+                self.error(e);
+                changed = true;
+            }
+        }
         if platform::IN_BROWSER {
             changed |= self.exchange_files();
             platform::set_unsaved(self.docs.iter().any(|d| d.session.dirty));

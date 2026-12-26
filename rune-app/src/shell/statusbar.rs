@@ -39,11 +39,17 @@ pub fn view(ui: &Ui, r: Rect) -> El {
     if v.angle != 0.0 {
         left = left.child(small(format!("{:.0}°", v.angle)));
     }
-    left = left.child(small(format!("{w} × {h} px"))).child(small(s.session().mode_badge().replace('/', " ")));
-    if let Some(p) = s.hover.map(|p| s.xform().to_doc(p)).filter(|p| p[0] >= 0.0 && p[1] >= 0.0 && p[0] < w as f32 && p[1] < h as f32) {
+    left = left.child(small(format!("{w} × {h} px")));
+    if r.w >= 800.0 {
+        left = left.child(small(s.session().mode_badge().replace('/', " ")));
+    }
+    if r.w >= 800.0
+        && let Some(p) = s.hover.map(|p| s.xform().to_doc(p)).filter(|p| p[0] >= 0.0 && p[1] >= 0.0 && p[0] < w as f32 && p[1] < h as f32)
+    {
         left = left.child(small(format!("X {}  Y {}", p[0].floor(), p[1].floor())));
     }
     let hint = if let Some(d) = &s.dialog { format!("{}: Enter applies, Esc cancels.", d.title(s)) } else { s.tools.tool.hint().to_string() };
+    let hint = measure::fit(&hint, (r.w - 320.0).max(80.0), 11.0, 450.0);
     row()
         .w(r.w)
         .h(r.h)

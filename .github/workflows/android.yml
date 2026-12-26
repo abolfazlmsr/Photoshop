@@ -8,6 +8,7 @@ name: Android release APK (arm64-v8a)
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
@@ -23,10 +24,30 @@ env:
   RUNE_REF: 22b484a2f18bfcabee83166f44f3e084381db019
 
 jobs:
+  # BOTH variants are built on every update: Photoshop Mobile and
+  # Photoshop Mobile DD (Desktop Design). They are separate apps with
+  # different packages, so they install side by side and each one only
+  # ever updates itself.
   android:
-    name: Release APK arm64-v8a
+    name: ${{ matrix.label }} APK arm64-v8a
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: mobile
+            label: Photoshop Mobile
+            feature: variant-mobile
+            manifest: AndroidManifest-mobile.xml
+            package: dev.rattlecraft.photoshop.mobile
+            apk: Photoshop-Mobile.apk
+          - variant: dd
+            label: Photoshop Mobile DD
+            feature: variant-dd
+            manifest: AndroidManifest-dd.xml
+            package: dev.rattlecraft.photoshop.mobile.dd
+            apk: Photoshop-Mobile-DD.apk
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,7 +67,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: android-arm64-release
+          shared-key: android-arm64-release-${{ matrix.variant }}
           cache-on-failure: true
           workspaces: |
             rattlecraft/rune-app
@@ -72,7 +93,7 @@ jobs:
 
       - name: Check the app compiles for Android
         working-directory: rattlecraft
-        run: cargo check --release --target aarch64-linux-android --manifest-path rune-app/Cargo.toml --lib
+        run: cargo check --release --target aarch64-linux-android --manifest-path rune-app/Cargo.toml --lib --features ${{ matrix.feature }}
 
       - name: Build release APK (arm64-v8a)
         run: |
@@ -80,29 +101,64 @@ jobs:
           cargo run --release --manifest-path rune-upstream/crates/rune-cli/Cargo.toml -- \
             android build \
             --manifest-path rattlecraft/rune-app/Cargo.toml \
-            --android-manifest rattlecraft/rune-app/AndroidManifest.xml \
+            --android-manifest rattlecraft/rune-app/${{ matrix.manifest }} \
             --res rattlecraft/android/res \
             --release \
             --abi arm64-v8a \
+            --features ${{ matrix.feature }} \
             --strip symbols \
             --out-dir "$GITHUB_WORKSPACE/out"
+          mv out/*.apk "out/${{ matrix.apk }}"
+          ls -lh out/
 
       - name: Verify APK
         run: |
           set -euo pipefail
           ls -lh out/
-          apk=$(ls out/*.apk | head -n 1)
+          apk="out/${{ matrix.apk }}"
           echo "APK: $apk"
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$build_tools/aapt2" dump badging "$apk" | head -20
+          badging=$("$build_tools/aapt2" dump badging "$apk")
+          echo "$badging" | head -20
+          echo "$badging" | grep -q "package: name='${{ matrix.package }}'"
+          echo "$badging" | grep -q "application-label:'${{ matrix.label }}'"
+          echo "$badging" | grep -q "native-code: 'arm64-v8a'"
           "$build_tools/apksigner" verify --verbose "$apk"
           unzip -l "$apk" | grep -E 'lib/|classes' || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rattlecraft-android-arm64-release
-          path: out/*.apk
+          name: ${{ matrix.apk }}
+          path: out/${{ matrix.apk }}
           if-no-files-found: error
+
+  # A version tag publishes BOTH APKs in one GitHub Release.
+  release:
+    name: GitHub Release (both APKs)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Photoshop-Mobile*.apk
+          merge-multiple: true
+          path: apks
+      - name: Publish release with both APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh apks/
+          test -f apks/Photoshop-Mobile.apk
+          test -f apks/Photoshop-Mobile-DD.apk
+          gh release create "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk apks/Photoshop-Mobile-DD.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Photoshop Mobile + Photoshop Mobile DD $GITHUB_REF_NAME" \
+            --notes "Two separate apps, install side by side: Photoshop Mobile (mobile-adjusted layout) and Photoshop Mobile DD (Desktop Design layout). Each updates only itself." \
+            || gh release upload "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk apks/Photoshop-Mobile-DD.apk --repo "$GITHUB_REPOSITORY" --clobber
 
   web:
     name: Web version (secondary)

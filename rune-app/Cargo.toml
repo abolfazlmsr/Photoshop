@@ -1,6 +1,6 @@
 [package]
 name = "rattlecraft-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "RattleCraft: the desktop window of the image editor, built with the Rune framework"
 license = "Apache-2.0"
@@ -16,6 +16,11 @@ path = "src/main.rs"
 
 [features]
 tooling = ["rune/tooling"]
+# The two Android applications built from this source. They have different
+# application ids and labels, install side by side, and never update over
+# each other. See src/variant.rs.
+variant-mobile = []
+variant-dd = []
 
 # The settings of `rune bundle`, which makes the application for macOS, Windows and Linux. See docs/PACKAGING.md.
 # Only the own file type has a type name of macOS, because the package tool declares each name as a type of this
