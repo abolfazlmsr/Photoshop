@@ -1,0 +1,140 @@
+name: Android release APK (arm64-v8a)
+
+# Builds the original desktop source (rune-app + rust-engine) natively for
+# Android with Rune's own Android host. No WebView, no HTML wrapper.
+# Rune is checked out next to this repository because rune-app/Cargo.toml
+# references ../../rune-upstream.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUNE_REF: 22b484a2f18bfcabee83166f44f3e084381db019
+
+jobs:
+  android:
+    name: Release APK arm64-v8a
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rattlecraft
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/rune
+          ref: ${{ env.RUNE_REF }}
+          path: rune-upstream
+
+      - name: Install Rust (version pinned by Rune) + Android target
+        run: |
+          version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rune-upstream/rust-toolchain.toml)
+          echo "Rust $version"
+          rustup toolchain install "$version" --profile minimal --target aarch64-linux-android
+          rustup default "$version"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-arm64-release
+          cache-on-failure: true
+          workspaces: |
+            rattlecraft/rune-app
+            rune-upstream
+
+      - name: Configure Android NDK toolchain
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:?ANDROID_NDK_LATEST_HOME is not set}"
+          ndk_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc=$(ls -1 "$ndk_bin"/aarch64-linux-android*-clang | sort -V | tail -n 1)
+          echo "NDK: $ndk"
+          echo "CC: $cc"
+          {
+            echo "CC_aarch64_linux_android=$cc"
+            echo "CXX_aarch64_linux_android=${cc}++"
+            echo "AR_aarch64_linux_android=$ndk_bin/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$ndk_bin/llvm-ranlib"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$cc"
+          } >> "$GITHUB_ENV"
+          kotlinc -version
+          java -version
+
+      - name: Check the app compiles for Android
+        working-directory: rattlecraft
+        run: cargo check --release --target aarch64-linux-android --manifest-path rune-app/Cargo.toml --lib
+
+      - name: Build release APK (arm64-v8a)
+        run: |
+          set -euo pipefail
+          cargo run --release --manifest-path rune-upstream/crates/rune-cli/Cargo.toml -- \
+            android build \
+            --manifest-path rattlecraft/rune-app/Cargo.toml \
+            --android-manifest rattlecraft/rune-app/AndroidManifest.xml \
+            --res rattlecraft/android/res \
+            --release \
+            --abi arm64-v8a \
+            --strip symbols \
+            --out-dir "$GITHUB_WORKSPACE/out"
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          ls -lh out/
+          apk=$(ls out/*.apk | head -n 1)
+          echo "APK: $apk"
+          build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$build_tools/aapt2" dump badging "$apk" | head -20
+          "$build_tools/apksigner" verify --verbose "$apk"
+          unzip -l "$apk" | grep -E 'lib/|classes' || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rattlecraft-android-arm64-release
+          path: out/*.apk
+          if-no-files-found: error
+
+  web:
+    name: Web version (secondary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rattlecraft
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/rune
+          ref: ${{ env.RUNE_REF }}
+          path: rune-upstream
+      - name: Install Rust (version pinned by Rune) + wasm target
+        run: |
+          version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rune-upstream/rust-toolchain.toml)
+          rustup toolchain install "$version" --profile minimal --target wasm32-unknown-unknown
+          rustup default "$version"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web-release
+          cache-on-failure: true
+          workspaces: rattlecraft/rune-app
+      - name: Build web page
+        working-directory: rattlecraft
+        run: |
+          cargo install wasm-bindgen-cli --version "$(tools/build-web.sh --wasm-bindgen-version)" --locked
+          tools/build-web.sh
+          ls -lh dist/web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rattlecraft-web
+          path: rattlecraft/dist/web
+          if-no-files-found: error

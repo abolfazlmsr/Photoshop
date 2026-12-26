@@ -1,0 +1,98 @@
+[package]
+name = "rattlecraft-app"
+version = "0.1.0"
+edition = "2024"
+description = "RattleCraft: the desktop window of the image editor, built with the Rune framework"
+license = "Apache-2.0"
+
+# The web page needs a `cdylib`. The program for the desktop uses the `rlib`.
+[lib]
+name = "rattlecraft_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "RattleCraft"
+path = "src/main.rs"
+
+[features]
+tooling = ["rune/tooling"]
+
+# The settings of `rune bundle`, which makes the application for macOS, Windows and Linux. See docs/PACKAGING.md.
+# Only the own file type has a type name of macOS, because the package tool declares each name as a type of this
+# program.
+[package.metadata.rune.bundle]
+name = "RattleCraft"
+bin = "RattleCraft"
+id = "dev.rattlecraft.studio"
+icon = "assets/icon.png"
+file_types = [
+    "rcraft:application/x-rattlecraft:dev.rattlecraft.project:Editor",
+    "psd:image/vnd.adobe.photoshop::Editor",
+    "psb:image/vnd.adobe.photoshop::Editor",
+    "png:image/png::Editor",
+    "jpg:image/jpeg::Editor",
+    "jpeg:image/jpeg::Editor",
+    "tif:image/tiff::Editor",
+    "tiff:image/tiff::Editor",
+    "webp:image/webp::Editor",
+    "bmp:image/bmp::Editor",
+    "gif:image/gif::Editor",
+]
+
+[dependencies]
+rattlecraft-engine = { path = "../rust-engine" }
+# Only the features that work in all browsers. The feature `jspi` needs a new Chromium, and it is in the default features.
+rune = { path = "../../rune-upstream/crates/rune", default-features = false, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "css-grid",
+    "embedded-fonts",
+    "layer-effects",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "text-edit",
+    "virtual-list",
+    "web-browser",
+] }
+rune-kit = { path = "../../rune-upstream/crates/rune-kit", default-features = false, features = ["menu"] }
+serde_json = "1"
+rayon = "1"
+
+# The desktop has all default features, and the Open, Save and folder windows of the operating system.
+# Android uses the Storage Access Framework through handle-based dialogs instead
+# (see src/android_files.rs), so it does not enable the desktop dialog feature.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+rune = { path = "../../rune-upstream/crates/rune", features = ["native-file-dialog"] }
+
+# Native Android packaging (`rune android build --release --abi arm64-v8a`).
+# The manifest sits next to this file; the library name is the crate name.
+[package.metadata.rune.android]
+min_sdk = 26
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Node",
+    "Storage",
+    "Url",
+    "Window",
+] }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = true
