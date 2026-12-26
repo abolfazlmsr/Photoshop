@@ -46,7 +46,7 @@ pub fn view(ui: &Ui, r: Rect) -> El {
             row().key(key).role("button").help("Zoom the whole interface. Pinching anywhere does the same.")
                 .h(18.0).px(6.0).items_center().radius(4.0).hover(t.press).hit()
                 .on_press(move |st: &mut AppState| {
-                    st.ui_zoom_user.set((st.ui_zoom_user.get() * factor).clamp(0.5, 3.0));
+                    st.ui_zoom_user.set((st.ui_zoom_user.get() * factor).clamp(0.75, 1.6));
                     st.touch();
                 })
                 .child(small(label.to_string()).color(t.text2)),

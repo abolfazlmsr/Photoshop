@@ -716,6 +716,11 @@ pub fn import_with(file: &File, merged_only: bool, session: Option<&StudioSessio
     }
     let full_size = total + empty * pixel_size * 4 <= BUDGET;
     let cx = Context { file, space, patterns: patterns(file), light: light(file), w, h };
+    // On a phone, decoding every layer at once multiplies the peak
+    // memory and gets the application killed; one layer at a time.
+    #[cfg(target_os = "android")]
+    let parts: Vec<Result<Part, String>> = content.iter().map(|&i| read_record(&cx, &records[i], ids[i], full_size)).collect();
+    #[cfg(not(target_os = "android"))]
     let parts: Vec<Result<Part, String>> = content.par_iter().map(|&i| read_record(&cx, &records[i], ids[i], full_size)).collect();
     for (i, part) in content.into_iter().zip(parts) {
         let mut p = part?;

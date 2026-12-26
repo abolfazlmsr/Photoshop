@@ -161,7 +161,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // like a browser in desktop mode. The stage keeps its own pinch.
         #[cfg(target_os = "android")]
         {
-            let u = (st.ui_zoom_user.get() * (1.0 + ev.delta)).clamp(0.5, 3.0);
+            // Damped: a raw pinch relayouts the whole desktop interface
+            // on every event, which feels jumpy and slow on a phone.
+            let factor = (1.0 + ev.delta).clamp(0.8, 1.25).powf(0.45);
+            let u = (st.ui_zoom_user.get() * factor).clamp(0.75, 1.6);
             st.ui_zoom_user.set(u);
             return true;
         }
