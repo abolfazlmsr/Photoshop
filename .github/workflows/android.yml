@@ -138,7 +138,7 @@ jobs:
           pattern: Photoshop-Mobile.apk
           merge-multiple: true
           path: apks
-      - name: Publish release with both APKs
+      - name: Publish release APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -151,37 +151,3 @@ jobs:
             --notes "Photoshop Mobile: the desktop-design layout on the phone (arm64-v8a, release build)." \
             || gh release upload "$GITHUB_REF_NAME" apks/Photoshop-Mobile.apk --repo "$GITHUB_REPOSITORY" --clobber
 
-  web:
-    name: Web version (secondary)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: rattlecraft
-      - uses: actions/checkout@v4
-        with:
-          repository: anomalyco/rune
-          ref: ${{ env.RUNE_REF }}
-          path: rune-upstream
-      - name: Install Rust (version pinned by Rune) + wasm target
-        run: |
-          version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rune-upstream/rust-toolchain.toml)
-          rustup toolchain install "$version" --profile minimal --target wasm32-unknown-unknown
-          rustup default "$version"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: web-release
-          cache-on-failure: true
-          workspaces: rattlecraft/rune-app
-      - name: Build web page
-        working-directory: rattlecraft
-        run: |
-          cargo install wasm-bindgen-cli --version "$(tools/build-web.sh --wasm-bindgen-version)" --locked
-          tools/build-web.sh
-          ls -lh dist/web
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rattlecraft-web
-          path: rattlecraft/dist/web
-          if-no-files-found: error

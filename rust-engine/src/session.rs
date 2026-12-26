@@ -116,7 +116,7 @@ impl StudioSession {
         {
             static POOL: std::sync::Once = std::sync::Once::new();
             POOL.call_once(|| {
-                let _ = rayon::ThreadPoolBuilder::new().num_threads(4).build_global_thread_pool();
+                let _ = rayon::ThreadPoolBuilder::new().num_threads(4).build_global();
             });
         }
         let doc = Document::new(w, h, bg);

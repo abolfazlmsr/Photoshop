@@ -43,11 +43,6 @@ cargo run --release --manifest-path ../rune-upstream/crates/rune-cli/Cargo.toml 
 APK با کلید دیباگ امضا می‌شود تا روی گوشی خودت نصب شود؛ برای انتشار عمومی
 باید کلید انتشار خودت را بدهی (`--keystore`).
 
-### نسخه وب
-
-نسخه وب بخش فرعی است و همان‌طور که بالادست ساخته، با `tools/build-web.sh`
-بیلد می‌شود؛ در Actions هم artifact جداگانه دارد.
-
 ## English
 
 This repository is the original RattleCraft desktop source (`rune-app` +
@@ -63,8 +58,8 @@ phone through Rune's native Android host (`dev.rune.RuneActivity`).
 - The entry point is `rune::android_main!(start)` in `rune-app/src/lib.rs`;
   `start` is the exact function the desktop program runs.
 
-CI (`.github/workflows/android.yml`) builds the release APK and, secondarily,
-the web page. The APK is debug-signed for sideloading; pass `--keystore` for a
+CI (`.github/workflows/android.yml`) builds only the release APK.
+The web version was removed at the owner's order. The APK is debug-signed for sideloading; pass `--keystore` for a
 release key.
 
 ## License
